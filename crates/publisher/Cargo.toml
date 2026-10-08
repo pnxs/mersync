@@ -1,0 +1,15 @@
+[package]
+name = "mersync-publisher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mersync-core.workspace = true
+mersync-chunker.workspace = true
+mersync-store.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

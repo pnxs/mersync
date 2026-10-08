@@ -1,0 +1,23 @@
+[package]
+name = "mersync-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mersync-core.workspace = true
+mersync-store.workspace = true
+mersync-publisher.workspace = true
+mersync-transport.workspace = true
+mersync-sync.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tracing-subscriber.workspace = true
+
+[[bin]]
+name = "mersync"
+path = "src/main.rs"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,27 @@
+[workspace]
+members = ["crates/core", "crates/chunker", "crates/store", "crates/publisher", "crates/transport", "crates/sync", "crates/cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+
+[workspace.dependencies]
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "http2"] }
+clap = { version = "4", features = ["derive"] }
+filetime = "0.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+mersync-core = { path = "crates/core" }
+mersync-chunker = { path = "crates/chunker" }
+mersync-store = { path = "crates/store" }
+mersync-publisher = { path = "crates/publisher" }
+mersync-transport = { path = "crates/transport" }
+mersync-sync = { path = "crates/sync" }

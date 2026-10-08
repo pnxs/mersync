@@ -1,0 +1,269 @@
+use clap::{Parser, Subcommand, ValueEnum};
+use mersync_core::{Id, Params, Result, invalid};
+use mersync_store::{Store, bounded_read, lock};
+use mersync_transport::{HttpSource, Source};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    time::Instant,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "mersync",
+    version,
+    about = "Content-addressed snapshots and incremental file packages over static HTTP"
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Mode {
+    Snapshot,
+    Incremental,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Publish a quiesced source directory into a static HTTP store.
+    Publish {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long, default_value_t = 16384)]
+        min_chunk: u64,
+        #[arg(long, default_value_t = 262144)]
+        max_chunk: u64,
+        #[arg(long, default_value_t = 16)]
+        mask_bits: u64,
+        #[arg(long)]
+        timestamps: bool,
+    },
+    /// Activate a snapshot or export an incremental change package.
+    Sync {
+        #[arg(long)]
+        url: String,
+        #[arg(long, default_value = "latest")]
+        target: String,
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, value_enum, default_value = "snapshot")]
+        mode: Mode,
+        #[arg(long)]
+        from: Option<Id>,
+        #[arg(long)]
+        changes: Option<PathBuf>,
+        #[arg(long)]
+        allow_http: bool,
+    },
+    /// Compare two retained snapshots without reading file content.
+    Diff {
+        #[arg(long)]
+        store: PathBuf,
+        from: Id,
+        to: Id,
+    },
+    /// Show the authoritative active snapshot and pending journal.
+    Status {
+        #[arg(long)]
+        state: PathBuf,
+    },
+    /// Verify active files, selected metadata and cached manifests.
+    Verify {
+        #[arg(long)]
+        state: PathBuf,
+    },
+    /// Collect unreferenced objects (dry-run unless --apply is given).
+    Gc {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Verify and display a metadata object as JSON.
+    Inspect {
+        #[arg(long)]
+        store: PathBuf,
+        hash: Id,
+    },
+}
+fn print(value: serde_json::Value, json: bool) -> Result<()> {
+    let mut out = io::stdout().lock();
+    if json {
+        serde_json::to_writer(&mut out, &value)
+    } else {
+        serde_json::to_writer_pretty(&mut out, &value)
+    }
+    .map_err(|e| invalid(e.to_string()))?;
+    writeln!(out)?;
+    Ok(())
+}
+fn configured_output(state: &std::path::Path) -> Result<PathBuf> {
+    serde_json::from_slice(&bounded_read(&state.join("output.json"), 65536)?)
+        .map_err(|e| invalid(e.to_string()))
+}
+fn run(cli: Cli) -> Result<()> {
+    let started = Instant::now();
+    let json = cli.json;
+    match cli.command {
+        Command::Publish {
+            source,
+            store,
+            min_chunk,
+            max_chunk,
+            mask_bits,
+            timestamps,
+        } => {
+            let store = Store::new(store)?;
+            let id = mersync_publisher::publish(
+                &source,
+                &store,
+                Params {
+                    version: 1,
+                    min: min_chunk,
+                    max: max_chunk,
+                    mask_bits,
+                },
+                timestamps,
+            )?;
+            print(
+                serde_json::json!({"root":id,"seconds":started.elapsed().as_secs_f64()}),
+                json,
+            )
+        }
+        Command::Sync {
+            url,
+            target,
+            state,
+            output,
+            mode,
+            from,
+            changes,
+            allow_http,
+        } => {
+            match mode {
+                Mode::Snapshot if from.is_some() || changes.is_some() => {
+                    return Err(invalid("--from/--changes require incremental mode"));
+                }
+                Mode::Incremental if from.is_none() || changes.is_none() => {
+                    return Err(invalid("incremental mode requires --from and --changes"));
+                }
+                _ => {}
+            }
+            let cache = Store::new(state.join("cache"))?;
+            let _guard = lock(&cache.root.join("private"))?;
+            let mut source = HttpSource::new(&url, cache, allow_http)?;
+            let target = if target == "latest" {
+                source.latest()?
+            } else {
+                target.parse()?
+            };
+            let result = match mode {
+                Mode::Snapshot => serde_json::to_value(mersync_sync::sync_snapshot(
+                    &mut source,
+                    target,
+                    &state,
+                    &output,
+                )?),
+                Mode::Incremental => serde_json::to_value(mersync_sync::export_incremental(
+                    &mut source,
+                    from.unwrap(),
+                    target,
+                    &state,
+                    &output,
+                    &changes.unwrap(),
+                )?),
+            }
+            .map_err(|e| invalid(e.to_string()))?;
+            print(
+                serde_json::json!({"result":result,"http":source.metrics,"seconds":started.elapsed().as_secs_f64()}),
+                json,
+            )
+        }
+        Command::Diff { store, from, to } => {
+            let mut store = Store::new(store)?;
+            let _guard = lock(&store.root.join("private"))?;
+            let mut out = io::stdout().lock();
+            write!(
+                out,
+                "{{\"version\":1,\"from\":\"{from}\",\"to\":\"{to}\",\"changes\":["
+            )?;
+            let mut first = true;
+            mersync_sync::tree::diff(&mut store, from, to, |c| {
+                if !first {
+                    write!(out, ",")?;
+                }
+                first = false;
+                serde_json::to_writer(&mut out, &c).map_err(|e| invalid(e.to_string()))
+            })?;
+            writeln!(out, "]}}")?;
+            Ok(())
+        }
+        Command::Status { state } => {
+            let output = configured_output(&state)?;
+            let _guard = lock(&state)?;
+            print(
+                serde_json::json!({"active":mersync_sync::active_root(&output)?,"output":output,"pending":state.join("journal.json").exists()}),
+                json,
+            )
+        }
+        Command::Verify { state } => {
+            let output = configured_output(&state)?;
+            let _state_guard = lock(&state)?;
+            let _output_guard = lock(&output)?;
+            let mut store = Store::new(state.join("cache"))?;
+            let _cache_guard = lock(&store.root.join("private"))?;
+            let root =
+                mersync_sync::active_root(&output)?.ok_or_else(|| invalid("no active snapshot"))?;
+            mersync_sync::verify_tree(
+                &mut store,
+                root,
+                &output.join("generations").join(root.to_string()),
+            )?;
+            print(serde_json::json!({"root":root,"clean":true}), json)
+        }
+        Command::Gc {
+            store,
+            dry_run: _,
+            apply,
+        } => {
+            let store = Store::new(store)?;
+            print(
+                serde_json::to_value(mersync_sync::gc::collect(&store, !apply)?)
+                    .map_err(|e| invalid(e.to_string()))?,
+                json,
+            )
+        }
+        Command::Inspect { store, hash } => {
+            let store = Store::new(store)?;
+            let _guard = lock(&store.root.join("private"))?;
+            print(
+                serde_json::to_value(store.object(hash)?).map_err(|e| invalid(e.to_string()))?,
+                json,
+            )
+        }
+    }
+}
+fn main() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(io::stderr)
+        .try_init();
+    let cli = Cli::parse();
+    let json = cli.json;
+    if let Err(e) = run(cli) {
+        if json {
+            eprintln!("{}", serde_json::json!({"error":e.to_string()}));
+        } else {
+            eprintln!("mersync: {e}");
+        }
+        std::process::exit(1);
+    }
+}
