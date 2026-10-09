@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use mersync_core::{Id, Params, Result, invalid};
-use mersync_store::{Store, bounded_read, lock};
-use mersync_transport::{HttpSource, Source};
+use mersync_store::{Store, atomic_write, bounded_read, ensure_dir, lock};
+use mersync_transport::{Source, UrlSource};
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -27,6 +27,11 @@ enum Mode {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Initialize a local sync directory with .mersync metadata.
+    Init {
+        #[arg(default_value = ".")]
+        directory: PathBuf,
+    },
     /// Publish a quiesced source directory into a static HTTP store.
     Publish {
         #[arg(long)]
@@ -48,10 +53,11 @@ enum Command {
         url: String,
         #[arg(long, default_value = "latest")]
         target: String,
+        /// Override the default .mersync directory.
         #[arg(long)]
-        state: PathBuf,
+        state: Option<PathBuf>,
         #[arg(long)]
-        output: PathBuf,
+        output: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "snapshot")]
         mode: Mode,
         #[arg(long)]
@@ -71,12 +77,16 @@ enum Command {
     /// Show the authoritative active snapshot and pending journal.
     Status {
         #[arg(long)]
-        state: PathBuf,
+        state: Option<PathBuf>,
+        #[arg(long, conflicts_with = "state")]
+        output: Option<PathBuf>,
     },
     /// Verify active files, selected metadata and cached manifests.
     Verify {
         #[arg(long)]
-        state: PathBuf,
+        state: Option<PathBuf>,
+        #[arg(long, conflicts_with = "state")]
+        output: Option<PathBuf>,
     },
     /// Collect unreferenced objects (dry-run unless --apply is given).
     Gc {
@@ -109,10 +119,47 @@ fn configured_output(state: &std::path::Path) -> Result<PathBuf> {
     serde_json::from_slice(&bounded_read(&state.join("output.json"), 65536)?)
         .map_err(|e| invalid(e.to_string()))
 }
+fn find_state(state: Option<PathBuf>, output: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(state) = state {
+        return Ok(state);
+    }
+    if let Some(output) = output {
+        return Ok(output.join(".mersync"));
+    }
+    let cwd = std::env::current_dir()?;
+    for parent in cwd.ancestors() {
+        let state = parent.join(".mersync");
+        if state.is_dir() {
+            return Ok(state);
+        }
+    }
+    Err(invalid(
+        "no .mersync directory found; run mersync init or specify --output/--state",
+    ))
+}
 fn run(cli: Cli) -> Result<()> {
     let started = Instant::now();
     let json = cli.json;
     match cli.command {
+        Command::Init { directory } => {
+            ensure_dir(&directory)?;
+            let output = directory.canonicalize()?;
+            let state = output.join(".mersync");
+            let _guard = lock(&state)?;
+            let config = state.join("output.json");
+            if config.exists() {
+                if configured_output(&state)? != output {
+                    return Err(invalid("state belongs to another output"));
+                }
+            } else {
+                atomic_write(
+                    &config,
+                    &serde_json::to_vec(&output).map_err(|e| invalid(e.to_string()))?,
+                )?;
+            }
+            Store::new(state.join("cache"))?;
+            print(serde_json::json!({"output": output, "state": state}), json)
+        }
         Command::Publish {
             source,
             store,
@@ -157,9 +204,24 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 _ => {}
             }
+            let (state, output) = match mode {
+                Mode::Snapshot => match output {
+                    Some(output) => (state.unwrap_or_else(|| output.join(".mersync")), output),
+                    None => {
+                        let state = find_state(state, None)?;
+                        let output = configured_output(&state)?;
+                        (state, output)
+                    }
+                },
+                Mode::Incremental => {
+                    let output =
+                        output.ok_or_else(|| invalid("incremental mode requires --output"))?;
+                    (find_state(state, None)?, output)
+                }
+            };
             let cache = Store::new(state.join("cache"))?;
             let _guard = lock(&cache.root.join("private"))?;
-            let mut source = HttpSource::new(&url, cache, allow_http)?;
+            let mut source = UrlSource::new(&url, cache, allow_http)?;
             let target = if target == "latest" {
                 source.latest()?
             } else {
@@ -182,6 +244,7 @@ fn run(cli: Cli) -> Result<()> {
                 )?),
             }
             .map_err(|e| invalid(e.to_string()))?;
+            mersync_sync::gc::collect_metadata_locked(&source.cache)?;
             print(
                 serde_json::json!({"result":result,"http":source.metrics,"seconds":started.elapsed().as_secs_f64()}),
                 json,
@@ -206,7 +269,8 @@ fn run(cli: Cli) -> Result<()> {
             writeln!(out, "]}}")?;
             Ok(())
         }
-        Command::Status { state } => {
+        Command::Status { state, output } => {
+            let state = find_state(state, output)?;
             let output = configured_output(&state)?;
             let _guard = lock(&state)?;
             print(
@@ -214,10 +278,19 @@ fn run(cli: Cli) -> Result<()> {
                 json,
             )
         }
-        Command::Verify { state } => {
+        Command::Verify { state, output } => {
+            let state = find_state(state, output)?;
             let output = configured_output(&state)?;
             let _state_guard = lock(&state)?;
-            let _output_guard = lock(&output)?;
+            let meta = output.join(".mersync");
+            let _output_guard = if state.canonicalize()? != meta.canonicalize()? {
+                Some(lock(&meta)?)
+            } else {
+                None
+            };
+            if state.join("journal.json").exists() {
+                return Err(invalid("unfinished sync; resume sync before verifying"));
+            }
             let mut store = Store::new(state.join("cache"))?;
             let _cache_guard = lock(&store.root.join("private"))?;
             let root =
@@ -225,7 +298,11 @@ fn run(cli: Cli) -> Result<()> {
             mersync_sync::verify_tree(
                 &mut store,
                 root,
-                &output.join("generations").join(root.to_string()),
+                &if meta.join("root").exists() {
+                    output.clone()
+                } else {
+                    output.join("generations").join(root.to_string())
+                },
             )?;
             print(serde_json::json!({"root":root,"clean":true}), json)
         }

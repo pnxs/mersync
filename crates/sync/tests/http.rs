@@ -137,7 +137,7 @@ fn static_http_sync_incremental_reuse_ref_pinning_and_retry() {
     let out = t.path().join("out");
     sync_snapshot(&mut http, pinned, &state, &out).unwrap();
     assert_eq!(active_root(&out).unwrap(), Some(a));
-    assert_eq!(fs::read(out.join("active/big")).unwrap(), original);
+    assert_eq!(fs::read(out.join("big")).unwrap(), original);
     let before = http.metrics.chunk_bytes;
     let package = t.path().join("delta");
     let report = package.join("changes.json");

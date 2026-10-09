@@ -18,7 +18,7 @@ Remaining fault-validation work: power loss at every fsync/rename boundary, real
 
 ## Measured smoke run (2026-10-08)
 
-Release binary, local Python static host, 1000 small files and a 16 MiB streamed random file. These measurements precede adding the changed-file summary counter; byte identities and HTTP paths are unchanged.
+Historical measurements of the former client with a persistent content cache and retained payload generations: release binary, local Python static host, 1000 small files and a 16 MiB streamed random file. They do not describe the current direct-tree client with metadata-only caching.
 
 | Scenario | HTTP requests | Metadata bytes | Chunk bytes |
 |---|---:|---:|---:|
@@ -28,6 +28,6 @@ Release binary, local Python static host, 1000 small files and a 16 MiB streamed
 | Skip 30 snapshots | 7 | 489 | 2 |
 | Roll back to retained generation | 0 | 0 | 0 |
 
-Incremental export from a fresh cache fetched the entire changed 16 MiB file (16,778,240 content bytes), as expected: unchanged-file exclusion does not eliminate the need for content that is absent locally. Full snapshot staging rewrites all target files even when network transfers are small; this remains a disk-write optimization opportunity.
+In that run, incremental export from a fresh cache fetched the entire changed 16 MiB file (16,778,240 content bytes). The current client reuses chunks from the installed predecessor of a changed file and preserves unchanged file inodes through temporary hardlinks. It retains metadata only and reconstructs rollbacks without historical payload generations. Its automated local-store test checks that a 2 MiB file insertion transfers under half the file size, that persisted cache objects are all metadata totaling under 1% of the payload size in that fixture, and that staging/backups are removed after success. These fixture thresholds are not general bounds for datasets with many small files.
 
 The full filesystem million-file / 1 GiB benchmark and 1000-client load run have not been executed. A generated million-file hierarchy is exercised in the automated scale test, with only 100 changed files and no content retrieval.

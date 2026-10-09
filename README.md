@@ -26,17 +26,40 @@ Expose `repo/v1/` with nginx, Apache, or another static server. See [docs/nginx.
 ## Complete snapshots
 
 ```sh
+mersync init ./installed
+cd ./installed
 mersync sync --url https://example.org/feed --target <trusted-root> \
-  --state ./state --output ./installed --json
-mersync status --state ./state
-mersync verify --state ./state
+  --json
+mersync status
+mersync verify
 ```
 
-Consumers read `installed/active/`. Generation directories are immutable; never edit them. Sync downloads verified objects to `state/cache/`, reconstructs the target into staging, fsyncs it, and atomically switches the active symlink. Earlier generations remain available. Roll back by synchronizing to their root hash. Repeating a completed target skips transfer; run `verify` to detect external file changes.
+`mersync init [directory]` creates `.mersync/` in the specified directory (the current directory by default). Repeating initialization preserves existing state. Like Git's `.git` discovery, `sync`, `status`, and `verify` search the current directory and then its parents for the nearest `.mersync/`. If none exists, they ask you to initialize a directory. From a subdirectory, `sync` still targets the initialized root.
 
-The state and output directories must not overlap. A state directory belongs to one snapshot output; cache, state, and output writers are locked. Interrupted sync leaves the active pointer authoritative and can be retried. An unfinished snapshot download prevents cache GC until it is resumed.
+Consumers read files directly in `installed/`. The output matches the published tree, with `.mersync/` as its only additional entry. `.mersync` is reserved at the snapshot root; a snapshot containing that entry is rejected. Keep the installed tree unchanged while syncing. Repeating a completed target verifies local files and skips content transfer; `verify` detects missing, modified and unexpected files.
 
-`--target latest` resolves and pins the ref once. HTTPS is required by default. For a local HTTP server, explicitly pass `--allow-http`. In production, obtain the target root through a trusted channel and pass it explicitly: object hashes establish integrity, and `latest` is not a signed release announcement. Signature envelopes are not yet implemented.
+`.mersync/` contains `cache/` (verified Merkle metadata only), `root` (the installed snapshot hash), `output.json` (the absolute output directory), `lock`, and a temporary `journal.json` for interrupted syncs. There is no persistent content-chunk cache and no retained payload generations. Unchanged files use temporary hardlinks while preparing an update; chunks of a changed file are reused directly from its verified installed predecessor. Missing chunks are fetched, verified, and streamed into the new file without being stored separately.
+
+Staging and backup directories exist under `.mersync/` only during an update. Changed files temporarily require space for their old and new contents. After all files are verified, root entries are moved into place and the installed root marker is committed; staging and backups are removed. Installation of a whole tree is not atomic: an interruption during those moves can leave a partial tree. The journal makes the next sync finish the pending installation, and `verify` refuses to report success while a journal exists. Pause consumers during installation if they require a consistent view of the entire tree.
+
+Existing `active`/`generations` installations are migrated on the next successful sync, including when the requested snapshot is unchanged. Legacy payload generations, the outer lock and cached content chunks are removed after installation. Rollback to an older root reconstructs it from installed files and the retained source snapshot; no local historical payload copy is kept.
+
+`sync --output PATH` can initialize and synchronize an explicit output directly; `status --output PATH` and `verify --output PATH` select its `.mersync/` without discovery. Existing installations can continue to use `--state PATH` on all three commands as an explicit override for cache and journal placement; output locks and transaction directories still live in the output's `.mersync/`.
+
+A state directory belongs to one snapshot output. It may be the output's `.mersync/` or a separate directory; other overlaps are rejected. Cache, state, and output writers are locked. Download or preparation failures leave installed files unchanged. An unfinished snapshot download prevents cache GC until it is resumed. An uninitialized output containing unmanaged files is rejected.
+
+`--target latest` resolves and pins the ref once. Network sources require HTTPS by default. For a local HTTP server, explicitly pass `--allow-http`. In production, obtain the target root through a trusted channel and pass it explicitly: object hashes establish integrity, and `latest` is not a signed release announcement. Signature envelopes are not yet implemented.
+
+For local tests, `file://` URLs read a published store directly without an HTTP server:
+
+```sh
+mersync publish --source ./dataset --store ./repo
+mersync init ./installed
+mersync sync --url "file://$(pwd)/repo" --target latest --output ./installed
+mersync verify --output ./installed
+```
+
+The URL points to the store root containing `v1/`, uses an absolute local path, and percent-encodes special characters (for example, `%20` for a space). No `--allow-http` is needed. Local sync supports both snapshots and incremental packages, verifies object hashes, and caches metadata in `.mersync/cache/`. Retention and recovery markers are written to the destination cache; the source store is only read. The existing JSON `http` metrics field also reports local reads, with `requests` remaining zero.
 
 ## Incremental import packages
 
@@ -58,7 +81,7 @@ package/
 
 Unchanged files have no payload. Deleted paths are listed, without deleting consumer files or database records. Directory additions preserve empty directories. The whole package is published after its files/report are verified. The report must be inside the package and outside `files/`. Retry with the same roots verifies an existing package; conflicting roots or modified payloads fail.
 
-The baseline's metadata must be available locally or on the retained server snapshot. Importer caches can be partial; keep the server snapshot until clients have fetched any required comparison nodes. Database import and checkpoint commits belong to the caller. Downloading does not advance a confirmed import checkpoint. After import, payloads and cached content chunks may be removed while retaining comparison metadata.
+The baseline's metadata must be available locally or on the retained server snapshot. Importer caches can be partial; keep the server snapshot until clients have fetched any required comparison nodes. Database import and checkpoint commits belong to the caller. Downloading does not advance a confirmed import checkpoint. After import, payloads may be removed while retaining comparison metadata. When the state has a verified installed snapshot matching the baseline, exports reuse its file chunks; otherwise changed payloads are fetched from the source. Exports do not persist a separate content cache.
 
 ## Inspect, diff and garbage collection
 
@@ -68,12 +91,13 @@ mersync diff --store ./repo <old-root> <new-root>
 mersync gc --store ./repo --dry-run
 mersync gc --store ./repo --apply
 mersync gc --store ./import-state/cache --apply
+mersync gc --store ./installed/.mersync/cache --apply
 ```
 
-`inspect` verifies and prints metadata as JSON; chunk bytes are not metadata objects. `diff` emits the same change-report schema without reading content. `gc` defaults to dry-run and locks against concurrent publication/downloads. It retains published snapshot roots (`private/retained/`) and importer comparison roots (`private/import-roots/`); importer roots preserve cached metadata without pinning content. Published snapshots/generations have no automatic retention expiry, so GC mainly removes orphan objects until a retention policy is added.
+`inspect` verifies and prints metadata as JSON; chunk bytes are not metadata objects. `diff` emits the same change-report schema without reading content. `gc` defaults to dry-run and locks against concurrent publication/downloads. It retains published snapshot roots (`private/retained/`) and client/importer comparison roots (`private/import-roots/`); comparison roots preserve cached metadata without pinning content. Successful CLI syncs automatically remove orphan cache objects and legacy cached content, converting old cache retention markers to metadata-only roots. Published source snapshots and comparison metadata have no automatic retention expiry.
 
 ## Current limits
 
-Requests run sequentially with a bound of one, connection reuse, timeouts, and bounded retries. Full snapshot materialization currently rewrites files from chunks; hardlink/reflink reuse is not implemented. JSON is inspection/report output, not an alternative wire format. Per-record database checkpoint APIs, signatures, automatic retention expiry, and client adoption of unmanaged files are future work. POSIX permissions other than executable bits, ownership, ACLs and xattrs are outside v1.
+Requests run sequentially with a bound of one, connection reuse, timeouts, and bounded retries. Changed files are reconstructed in full, reusing chunks from their installed predecessor; unchanged files retain their inode through temporary hardlinks. Cross-file chunk reuse, reflinks and whole-tree atomic installation are not implemented. JSON is inspection/report output, not an alternative wire format. Per-record database checkpoint APIs, signatures, automatic retention expiry, and client adoption of unmanaged files are future work. POSIX permissions other than executable bits, ownership, ACLs and xattrs are outside v1.
 
 See [DESIGN.md](DESIGN.md) for exact schemas and Buzhash constants, [SPEC.md](SPEC.md) for requirements, and [docs/benchmarks.md](docs/benchmarks.md) for the benchmark runner and validation limits.

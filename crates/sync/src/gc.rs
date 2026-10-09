@@ -66,6 +66,24 @@ pub struct GcResult {
 }
 pub fn collect(store: &Store, dry_run: bool) -> Result<GcResult> {
     let _guard = lock(&store.root.join("private"))?;
+    collect_locked(store, dry_run, true)
+}
+/// Remove cached content and orphans, retaining comparison metadata.
+/// The caller must hold the store's private writer lock.
+pub fn collect_metadata_locked(store: &Store) -> Result<GcResult> {
+    let retained = store.root.join("private/retained");
+    if retained.exists() {
+        for e in fs::read_dir(&retained)? {
+            let e = e?;
+            let id = parse_ref(&bounded_read(&e.path(), 65)?)?;
+            store.retain(id, false)?;
+            fs::remove_file(e.path())?;
+        }
+        sync_dir(&retained)?;
+    }
+    collect_locked(store, false, false)
+}
+fn collect_locked(store: &Store, dry_run: bool, keep_content: bool) -> Result<GcResult> {
     let pending = store.root.join("private/pending");
     if pending.exists() && fs::read_dir(pending)?.next().is_some() {
         return Err(invalid(
@@ -80,7 +98,7 @@ pub fn collect(store: &Store, dry_run: bool) -> Result<GcResult> {
         ensure_dir(&temp.join(sub))?;
     }
     let result = (|| {
-        for (name, content) in [("retained", true), ("import-roots", false)] {
+        for (name, content) in [("retained", keep_content), ("import-roots", false)] {
             let dir = store.root.join("private").join(name);
             if dir.exists() {
                 for e in fs::read_dir(dir)? {
@@ -92,7 +110,7 @@ pub fn collect(store: &Store, dry_run: bool) -> Result<GcResult> {
         }
         let latest = store.root.join("v1/refs/latest");
         if latest.exists() {
-            mark(store, store.latest()?, true, &temp, 0)?;
+            mark(store, store.latest()?, keep_content, &temp, 0)?;
         }
         let mut result = GcResult {
             objects: 0,

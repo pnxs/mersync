@@ -66,7 +66,7 @@ v1/refs/latest           # atomic published pointer: lowercase root hash + newli
 - Writes: stream to a unique temp file, hash while writing, fsync temp file, atomic rename/link into place, fsync containing directory where required.
 - Never overwrite a different existing object at the same hash; verify existing object before reuse when integrity is uncertain.
 - Bound concurrent downloads and open file descriptors.
-- Maintain a persistent cache of verified objects. Untrusted cache entries are rehashed on use or tracked by a robust integrity policy.
+- Maintain a persistent cache of verified metadata only on clients. Content chunks belong in the publisher store and installed files, never in a redundant client cache. Cached metadata is rehashed on use.
 - Implement mark-and-sweep GC only after reachability is defined. Protect all retained snapshot roots and active/in-progress client roots. Use locking or a generation-based protocol so GC cannot delete objects being published or downloaded.
 - Optional storage compression is deferred: avoid confusing compressed transport bytes with canonical chunk identity.
 
@@ -95,14 +95,14 @@ GET v1/objects/{first-two-hex}/{remaining-hex}    -> immutable object bytes (inc
 Inputs: source URL, target root hash or `latest`, local active root, local cache path, output directory.
 
 1. Resolve and pin target snapshot root.
-2. Validate snapshot object and schema. Compare with active root; if identical, exit without data transfer.
+2. Validate snapshot object and schema. Reserve `.mersync` at the snapshot root. Verify the installed tree; if the root is identical, exit without content transfer (except when migrating a legacy layout).
 3. Traverse target Merkle tree lazily. Compare locally available old nodes where possible; skip matching hashes. Build a bounded work queue for changed files and missing chunks.
-4. Query local object store first. Download missing metadata and chunks concurrently, verify all hashes, and persist safely.
-5. Materialize the target tree into a staging directory, using hardlinks or reflinks only when correct and safe; otherwise stream file contents from chunks. Never alter the active tree during staging.
+4. Query the local metadata store first. Reuse content chunks by validated hash from a changed file's installed predecessor; fetch remaining chunks and stream them into the new file without persisting separate chunk objects.
+5. Materialize the target tree into a staging directory within `.mersync`, using temporary hardlinks for unchanged files without mutating their metadata. Changed files temporarily require old/new content space. Never alter installed files during preparation.
 6. Verify each reconstructed file against its declared file digest and length; verify required metadata and completeness.
-7. Persist an activation journal, fsync staging contents as required, then atomically switch an `active` symlink or pointer to the new immutable generation directory. Atomic rename applies to the pointer, not arbitrary multi-file overwrites.
-8. Persist active root and journal state consistently. Recover on restart by inspecting pointer and journal; a single authoritative active pointer is preferable to separately committed, conflicting state.
-9. Retain the previous generation for rollback until retention policy permits deletion.
+7. Persist a preparation journal before writing staging files. After verification, mark the journal as installing; move old root entries to backups within `.mersync` and rename staged entries directly into the output. Persist each move. Whole-tree installation is not atomic, and interrupted installation may expose a partial tree until recovery.
+8. Verify installed files, retain comparison metadata, and commit the installed hash in `.mersync/root`. Replay interrupted moves using staging/backup presence; replay interrupted cleanup using the committed root marker. `verify` refuses a pending journal.
+9. Remove all staging, backups and legacy payload generations after success. Retain metadata only; rollback reconstructs from the installed tree and source snapshot. Migrate old `active`/`generations` layouts and clear legacy content caches automatically, including unchanged-target syncs.
 
 ### Incremental export for database importers
 
@@ -122,7 +122,7 @@ Application-level DB commit and snapshot checkpoint MUST be coordinated in one t
 - Idempotent operations: rerunning snapshot sync with `--target HASH` after any interruption must converge to exactly the same tree. Rerunning incremental sync with the same baseline and pinned target must produce the same payloads and change report; an existing completed package is verified before reuse, and conflicting output is an error.
 - Failures during download leave active snapshot unchanged.
 - Failures during materialization leave active snapshot unchanged.
-- Failures before pointer swap leave old snapshot active; after swap leave new snapshot active. Recovery must not produce a mixed tree.
+- Failures during installation can temporarily leave a partial tree. Resume the journal before allowing consumers to use it or reporting successful verification; recovery must converge to the complete recorded target.
 - Disk-full, hash mismatch, 404, corrupt metadata, permission failure, path traversal, and server ref changes must have explicit error paths.
 - Protect against malicious names (`..`, absolute paths, NUL, separators), symlink traversal, decompression bombs if compression added, integer overflows, oversized metadata, and recursive cycles in a hostile DAG.
 
@@ -140,6 +140,12 @@ Application-level DB commit and snapshot checkpoint MUST be coordinated in one t
 Examples:
 ```
 mersync publish --source ./dataset --store ./repo
+mersync init /srv/dataset
+cd /srv/dataset
+mersync sync --url https://example.invalid --target latest
+mersync sync --url file:///absolute/path/to/repo --target latest
+mersync status
+mersync verify
 mersync sync --url https://example.invalid --target latest --state /var/lib/mersync --output /srv/dataset
 mersync sync --url https://example.invalid --target <hash> --state /var/lib/mersync --output /srv/dataset
 mersync sync --mode incremental --url https://example.invalid --from <baseline-hash> --target latest --state /var/lib/mersync --output ./import-package --changes ./import-package/changes.json
@@ -150,6 +156,8 @@ mersync gc --store ./repo --dry-run
 ```
 
 The sync examples assume `./repo` is exposed at `https://example.invalid/` by a static HTTP server. Provide a sample nginx configuration in the deployment documentation, including cache rules for objects and refs and restrictions on non-public files.
+
+`init [directory]` creates `.mersync` in the specified directory, defaulting to the current directory. Snapshot `sync`, `status`, and `verify` discover the nearest `.mersync` by walking from the current directory to the filesystem root. The initialized output directory is recorded in `.mersync/output.json`; cache and recovery data remain in `.mersync`. `--state` remains an explicit override for separate state directories. Snapshot `sync --output PATH` defaults to `PATH/.mersync`; `status` and `verify` also accept `--output PATH`. Incremental exports require `--output` and use the discovered state or an explicit `--state`; the package and its state must not overlap.
 
 Emit structured progress and machine-readable JSON output (`--json`) for appliance integration.
 
@@ -188,7 +196,7 @@ Do not assert a throughput target without measurement; report bytes transferred 
 
 **M4**: HTTP client compatible with ordinary static servers, missing-object downloads, request limits, integrity checks, and integration tests against a static HTTP server.
 
-**M5**: Staging materializer, atomic generation switch, journal, resume and rollback; incremental change packages with verified payloads and deletion reports.
+**M5**: Staging materializer within `.mersync`, direct-tree installation, journal, resume and rollback without retained payload generations; incremental change packages with verified payloads and deletion reports.
 
 **M6**: GC, security hardening, benchmark suite, docs and packaging, including static HTTP hosting configuration.
 

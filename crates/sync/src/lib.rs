@@ -1,8 +1,10 @@
 pub mod gc;
+mod snapshot;
 pub mod tree;
 use mersync_core::{Id, Kind, MAX_DEPTH, Metadata, Object, Result, invalid};
 use mersync_store::{atomic_write, bounded_read, ensure_dir, lock, sync_dir, unique};
 use mersync_transport::Source;
+pub use snapshot::{SyncResult, active_root, sync_snapshot};
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Read, Write},
@@ -71,173 +73,6 @@ pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<
     apply_metadata(path, &metadata, true)?;
     Ok(written)
 }
-fn materialize_dir(source: &mut dyn Source, id: Id, path: &Path, depth: usize) -> Result<u64> {
-    if depth > MAX_DEPTH {
-        return Err(invalid("tree depth limit"));
-    }
-    ensure_dir(path)?;
-    let mut dir = Directory::new(source, id)?;
-    let mut bytes = 0u64;
-    while let Some(e) = dir.next(source)? {
-        let p = path.join(e.name);
-        let n = match e.kind {
-            Kind::Directory => materialize_dir(source, e.id, &p, depth + 1)?,
-            Kind::File => materialize_file(source, e.id, &p)?,
-        };
-        bytes = bytes
-            .checked_add(n)
-            .ok_or_else(|| invalid("written bytes overflow"))?;
-    }
-    apply_metadata(path, &dir.metadata, false)?;
-    sync_dir(path)?;
-    Ok(bytes)
-}
-pub fn active_root(output: &Path) -> Result<Option<Id>> {
-    let pointer = output.join("active");
-    let target = match fs::read_link(&pointer) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let mut c = target.components();
-    if c.next() != Some(Component::Normal(std::ffi::OsStr::new("generations"))) {
-        return Err(invalid("invalid active pointer"));
-    }
-    let Some(Component::Normal(hash)) = c.next() else {
-        return Err(invalid("invalid active pointer"));
-    };
-    if c.next().is_some() {
-        return Err(invalid("invalid active pointer"));
-    }
-    Ok(Some(
-        hash.to_str()
-            .ok_or_else(|| invalid("invalid active hash"))?
-            .parse()?,
-    ))
-}
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Journal {
-    target: Id,
-    staging: String,
-}
-#[derive(serde::Serialize)]
-pub struct SyncResult {
-    pub target: Id,
-    pub previous: Option<Id>,
-    pub bytes_written: u64,
-    pub changed_files: u64,
-    pub unchanged: bool,
-}
-pub fn sync_snapshot(
-    source: &mut dyn Source,
-    target: Id,
-    state: &Path,
-    output: &Path,
-) -> Result<SyncResult> {
-    ensure_dir(state)?;
-    ensure_dir(output)?;
-    let _state_lock = lock(state)?;
-    let _output_lock = lock(output)?;
-    let state = state.canonicalize()?;
-    let output = output.canonicalize()?;
-    if state.starts_with(&output) || output.starts_with(&state) {
-        return Err(invalid("state/output must not overlap"));
-    }
-    let (root, _) = tree::snapshot(source, target)?;
-
-    let config = state.join("output.json");
-    if config.exists() {
-        let stored: PathBuf =
-            serde_json::from_slice(&bounded_read(&config, 65536)?).map_err(json_error)?;
-        if stored != output {
-            return Err(invalid("state belongs to another output"));
-        }
-    } else {
-        atomic_write(&config, &serde_json::to_vec(&output).map_err(json_error)?)?;
-    }
-    let previous = active_root(&output)?;
-    let journal_path = state.join("journal.json");
-    // A stale journal never changes the authoritative active pointer. Staging is private to this tool.
-    if journal_path.exists() {
-        let journal: Journal =
-            serde_json::from_slice(&bounded_read(&journal_path, 65536)?).map_err(json_error)?;
-        source.clear_pending(journal.target)?;
-        if !journal.staging.starts_with(".staging-")
-            || journal.staging.contains('/')
-            || journal.staging.contains('\\')
-        {
-            return Err(invalid("invalid activation journal"));
-        }
-        let stage = output.join("generations").join(journal.staging);
-        if stage.exists() {
-            if !fs::symlink_metadata(&stage)?.is_dir() {
-                return Err(invalid("unsafe stale staging"));
-            }
-            fs::remove_dir_all(stage)?;
-            sync_dir(&output.join("generations"))?;
-        }
-        fs::remove_file(&journal_path)?;
-        sync_dir(&state)?;
-    }
-    if previous == Some(target) {
-        source.retain(target, true)?;
-        source.clear_pending(target)?;
-        return Ok(SyncResult {
-            target,
-            previous,
-            bytes_written: 0,
-            changed_files: 0,
-            unchanged: true,
-        });
-    }
-    ensure_dir(&output.join("generations"))?;
-    let generation = output.join("generations").join(target.to_string());
-    let mut changed_files = 0;
-    if let Some(old) = previous {
-        tree::diff(source, old, target, |c| {
-            if c.kind == Kind::File {
-                changed_files += 1;
-            }
-            Ok(())
-        })?;
-    } else {
-        changed_files = count_files(source, root, 0)?;
-    }
-    source.pending(target)?;
-    let bytes = if generation.exists() {
-        verify_tree(source, target, &generation)?;
-        0
-    } else {
-        let staging = format!(".staging-{}", unique());
-        let stage = output.join("generations").join(&staging);
-        atomic_write(
-            &journal_path,
-            &serde_json::to_vec(&Journal { target, staging }).map_err(json_error)?,
-        )?;
-        let n = materialize_dir(source, root, &stage, 0)?;
-        fs::rename(&stage, &generation)?;
-        sync_dir(&output.join("generations"))?;
-        n
-    };
-    source.retain(target, true)?;
-    let temp = output.join(format!(".active-{}", unique()));
-    std::os::unix::fs::symlink(Path::new("generations").join(target.to_string()), &temp)?;
-    fs::rename(temp, output.join("active"))?;
-    sync_dir(&output)?;
-    source.clear_pending(target)?;
-    // Record generation roots in the cache before releasing its writer lock; callers protect pending roots too.
-    if journal_path.exists() {
-        fs::remove_file(journal_path)?;
-        sync_dir(&state)?;
-    }
-    Ok(SyncResult {
-        target,
-        previous,
-        bytes_written: bytes,
-        changed_files,
-        unchanged: false,
-    })
-}
 fn check_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<()> {
     let (size, digest, tree, metadata) = file_object(source, id)?;
     let m = fs::symlink_metadata(path)?;
@@ -295,6 +130,9 @@ fn check_dir(source: &mut dyn Source, id: Id, path: &Path, depth: usize) -> Resu
     }
     let mut expected = 0;
     while let Some(e) = d.next(source)? {
+        if depth == 0 && e.name == ".mersync" {
+            return Err(invalid("snapshot root contains reserved .mersync entry"));
+        }
         expected += 1;
         let p = path.join(e.name);
         match e.kind {
@@ -302,7 +140,10 @@ fn check_dir(source: &mut dyn Source, id: Id, path: &Path, depth: usize) -> Resu
             Kind::File => check_file(source, e.id, &p)?,
         }
     }
-    let actual = fs::read_dir(path)?.try_fold(0, |n, e| e.map(|_| n + 1))?;
+    let actual = fs::read_dir(path)?.try_fold(0, |n, e| {
+        let e = e?;
+        Ok::<_, std::io::Error>(n + usize::from(!(depth == 0 && e.file_name() == ".mersync")))
+    })?;
     if actual != expected {
         return Err(invalid(format!(
             "unexpected directory entries: {}",
@@ -377,6 +218,27 @@ pub fn export_incremental(
     if output.exists() {
         return verify_package(source, from, to, &output, rel);
     }
+    let installed = if state.join("output.json").exists() {
+        let installed: PathBuf =
+            serde_json::from_slice(&bounded_read(&state.join("output.json"), 65536)?)
+                .map_err(json_error)?;
+        if active_root(&installed)? == Some(from) && !state.join("journal.json").exists() {
+            let path = if installed.join(".mersync/root").exists() {
+                installed
+            } else {
+                installed.join("generations").join(from.to_string())
+            };
+            if verify_tree(source, from, &path).is_ok() {
+                Some(path)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let stage = parent.join(format!(".mersync-package-{}", unique()));
     ensure_dir(&stage.join("files"))?;
     let result = (|| {
@@ -400,11 +262,21 @@ pub fn export_incremental(
                     Kind::Directory => ensure_dir(&path)?,
                     Kind::File => {
                         bytes = bytes
-                            .checked_add(materialize_file(
-                                source,
-                                c.new.ok_or_else(|| invalid("missing target file"))?,
-                                &path,
-                            )?)
+                            .checked_add(if let Some(installed) = &installed {
+                                snapshot::materialize_reusing_file(
+                                    source,
+                                    c.new.ok_or_else(|| invalid("missing target file"))?,
+                                    c.old,
+                                    &installed.join(&c.path),
+                                    &path,
+                                )?
+                            } else {
+                                materialize_file(
+                                    source,
+                                    c.new.ok_or_else(|| invalid("missing target file"))?,
+                                    &path,
+                                )?
+                            })
                             .ok_or_else(|| invalid("written bytes overflow"))?;
                     }
                 }

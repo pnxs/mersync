@@ -56,26 +56,26 @@ fn a_b_c_direct_sync_rollback_and_verify() {
     let b = publish_root(&src, &s);
     fs::write(src.join("added"), b"C").unwrap();
     let c = publish_root(&src, &s);
-    let state = t.path().join("state");
     let output = t.path().join("output");
+    let state = output.join(".mersync");
     sync_snapshot(&mut s, a, &state, &output).unwrap();
     sync_snapshot(&mut s, c, &state, &output).unwrap();
     assert_eq!(active_root(&output).unwrap(), Some(c));
-    assert_eq!(fs::read(output.join("active/changed")).unwrap(), b"new");
-    assert!(!output.join("active/removed").exists());
-    assert!(output.join("active/empty").is_dir());
-    assert!(output.join("generations").join(a.to_string()).exists());
-    verify_tree(&mut s, c, &output.join("active").canonicalize().unwrap()).unwrap();
+    assert_eq!(fs::read(output.join("changed")).unwrap(), b"new");
+    assert!(!output.join("removed").exists());
+    assert!(output.join("empty").is_dir());
+    assert!(!output.join("generations").exists());
+    verify_tree(&mut s, c, &output.canonicalize().unwrap()).unwrap();
     sync_snapshot(&mut s, b, &state, &output).unwrap();
-    assert!(!output.join("active/added").exists());
+    assert!(!output.join("added").exists());
     sync_snapshot(&mut s, a, &state, &output).unwrap();
-    assert_eq!(fs::read(output.join("active/changed")).unwrap(), b"old");
+    assert_eq!(fs::read(output.join("changed")).unwrap(), b"old");
     assert!(sync_snapshot(&mut s, a, &state, &output).unwrap().unchanged);
-    fs::write(output.join("active/extra"), b"external").unwrap();
-    assert!(verify_tree(&mut s, a, &output.join("active").canonicalize().unwrap()).is_err());
-    fs::remove_file(output.join("active/extra")).unwrap();
-    fs::write(output.join("active/changed"), b"bad").unwrap();
-    assert!(verify_tree(&mut s, a, &output.join("active").canonicalize().unwrap()).is_err());
+    fs::write(output.join("extra"), b"external").unwrap();
+    assert!(verify_tree(&mut s, a, &output.canonicalize().unwrap()).is_err());
+    fs::remove_file(output.join("extra")).unwrap();
+    fs::write(output.join("changed"), b"bad").unwrap();
+    assert!(verify_tree(&mut s, a, &output.canonicalize().unwrap()).is_err());
 }
 #[test]
 fn incremental_files_deletions_empty_dirs_and_kind_changes() {
@@ -189,7 +189,7 @@ fn failed_materialization_and_journal_recovery_keep_active_tree() {
     source.fail_data = true;
     assert!(sync_snapshot(&mut source, b, &state, &output).is_err());
     assert_eq!(active_root(&output).unwrap(), Some(a));
-    assert_eq!(fs::read(output.join("active/changed")).unwrap(), b"old");
+    assert_eq!(fs::read(output.join("changed")).unwrap(), b"old");
     assert!(state.join("journal.json").exists());
     source.fail_data = false;
     sync_snapshot(&mut source, b, &state, &output).unwrap();
@@ -236,9 +236,9 @@ fn timestamps_permissions_and_metadata_only_change() {
     assert_eq!(c.iter().filter(|c| c.kind == Kind::File).count(), 1);
     let output = t.path().join("out");
     sync_snapshot(&mut s, b, &t.path().join("state"), &output).unwrap();
-    verify_tree(&mut s, b, &output.join("active").canonicalize().unwrap()).unwrap();
+    verify_tree(&mut s, b, &output.canonicalize().unwrap()).unwrap();
     assert_eq!(
-        fs::metadata(output.join("active/changed"))
+        fs::metadata(output.join("changed"))
             .unwrap()
             .permissions()
             .mode()
@@ -320,7 +320,7 @@ fn malformed_totals_symlinks_and_package_conflicts_are_rejected() {
     let out = t.path().join("out");
     let state = t.path().join("state");
     sync_snapshot(&mut store, original, &state, &out).unwrap();
-    let actual = out.join("active").canonicalize().unwrap();
+    let actual = out.canonicalize().unwrap();
     fs::remove_file(actual.join("changed")).unwrap();
     std::os::unix::fs::symlink(src.join("changed"), actual.join("changed")).unwrap();
     assert!(verify_tree(&mut store, original, &actual).is_err());
@@ -392,12 +392,7 @@ fn process_crash_recovery() {
     assert!(state.join("journal.json").exists());
     sync_snapshot(&mut store, b, &state, &output).unwrap();
     assert_eq!(active_root(&output).unwrap(), Some(b));
-    verify_tree(
-        &mut store,
-        b,
-        &output.join("active").canonicalize().unwrap(),
-    )
-    .unwrap();
+    verify_tree(&mut store, b, &output.canonicalize().unwrap()).unwrap();
 }
 
 #[test]
@@ -437,7 +432,7 @@ fn multilevel_chunk_tree_roundtrip_and_offsets() {
     assert_eq!(offset, 20000);
     let output = t.path().join("out");
     sync_snapshot(&mut store, target, &t.path().join("state"), &output).unwrap();
-    assert_eq!(fs::read(output.join("active/many-chunks")).unwrap(), bytes);
+    assert_eq!(fs::read(output.join("many-chunks")).unwrap(), bytes);
 }
 
 #[test]
