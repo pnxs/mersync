@@ -1,11 +1,14 @@
 use mersync_core::{Id, MAX_DEPTH, Object, Result, invalid};
-use mersync_store::{Store, bounded_read, ensure_dir, lock, parse_ref, sync_dir, unique};
+use mersync_store::{Format, Store, bounded_read, ensure_dir, parse_ref, sync_dir, unique};
 use std::{
     fs::{self, File},
     path::Path,
 };
 
 pub fn retain(store: &Store, id: Id, content: bool) -> Result<()> {
+    if store.is_metadata() {
+        return store.retain(id, false);
+    }
     let dir = if content { "retained" } else { "import-roots" };
     mersync_store::atomic_write(
         &store.root.join("private").join(dir).join(id.to_string()),
@@ -24,7 +27,7 @@ fn mark(store: &Store, id: Id, content: bool, marks: &Path, depth: usize) -> Res
     File::create(visited)?;
     let marker = marks.join("live").join(id.to_string());
     File::create(marker)?;
-    if !store.path(id).exists() && !content {
+    if !content && !store.contains(id)? {
         return Ok(());
     }
     match store.object(id)? {
@@ -48,7 +51,7 @@ fn mark(store: &Store, id: Id, content: bool, marks: &Path, depth: usize) -> Res
             }
             if content {
                 for c in leaves {
-                    if !store.path(c.id).is_file() {
+                    if !store.contains(c.id)? {
                         return Err(invalid("retained snapshot has missing content"));
                     }
                     File::create(marks.join("live").join(c.id.to_string()))?;
@@ -65,12 +68,15 @@ pub struct GcResult {
     pub dry_run: bool,
 }
 pub fn collect(store: &Store, dry_run: bool) -> Result<GcResult> {
-    let _guard = lock(&store.root.join("private"))?;
+    let _guard = store.writer_lock()?;
     collect_locked(store, dry_run, true)
 }
 /// Remove cached content and orphans, retaining comparison metadata.
-/// The caller must hold the store's private writer lock.
+/// The caller must hold the store's writer lock.
 pub fn collect_metadata_locked(store: &Store) -> Result<GcResult> {
+    if store.is_metadata() {
+        return collect_database(store, false);
+    }
     let retained = store.root.join("private/retained");
     if retained.exists() {
         for e in fs::read_dir(&retained)? {
@@ -84,6 +90,9 @@ pub fn collect_metadata_locked(store: &Store) -> Result<GcResult> {
     collect_locked(store, false, false)
 }
 fn collect_locked(store: &Store, dry_run: bool, keep_content: bool) -> Result<GcResult> {
+    if store.is_metadata() {
+        return collect_database(store, dry_run);
+    }
     let pending = store.root.join("private/pending");
     if pending.exists() && fs::read_dir(pending)?.next().is_some() {
         return Err(invalid(
@@ -108,8 +117,7 @@ fn collect_locked(store: &Store, dry_run: bool, keep_content: bool) -> Result<Gc
                 }
             }
         }
-        let latest = store.root.join("v1/refs/latest");
-        if latest.exists() {
+        if store.has_latest() {
             mark(store, store.latest()?, keep_content, &temp, 0)?;
         }
         let mut result = GcResult {
@@ -117,6 +125,14 @@ fn collect_locked(store: &Store, dry_run: bool, keep_content: bool) -> Result<Gc
             bytes: 0,
             dry_run,
         };
+        if store.format() == Format::V2 {
+            let live = temp.join("live");
+            let (objects, bytes) =
+                store.sweep_packs(|id| Ok(live.join(id.to_string()).exists()), dry_run)?;
+            result.objects = objects;
+            result.bytes = bytes;
+            return Ok(result);
+        }
         for prefix in fs::read_dir(store.root.join("v1/objects"))? {
             let prefix = prefix?;
             if !prefix.file_type()?.is_dir() {
@@ -152,4 +168,63 @@ fn collect_locked(store: &Store, dry_run: bool, keep_content: bool) -> Result<Gc
     })();
     fs::remove_dir_all(temp)?;
     result
+}
+
+fn mark_database(
+    store: &Store,
+    id: Id,
+    live: &mut std::collections::BTreeSet<Id>,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(invalid("GC reachability depth limit"));
+    }
+    if !live.insert(id) || !store.contains(id)? {
+        return Ok(());
+    }
+    match store.object(id)? {
+        Object::Snapshot { root, .. } => mark_database(store, root, live, depth + 1)?,
+        Object::Directory { entries, pages, .. } => {
+            for e in entries {
+                mark_database(store, e.id, live, depth + 1)?;
+            }
+            for id in pages {
+                mark_database(store, id, live, depth + 1)?;
+            }
+        }
+        Object::File { tree: Some(id), .. } => mark_database(store, id, live, depth + 1)?,
+        Object::ChunkListNode { branches, .. } => {
+            for b in branches {
+                mark_database(store, b.id, live, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn collect_database(store: &Store, dry_run: bool) -> Result<GcResult> {
+    if !store.metadata_refs("pending")?.is_empty() {
+        return Err(invalid(
+            "GC refused: unfinished snapshot download; resume sync first",
+        ));
+    }
+    let mut live = std::collections::BTreeSet::new();
+    for root in store.metadata_refs("retained")? {
+        mark_database(store, root, &mut live, 0)?;
+    }
+    let mut result = GcResult {
+        objects: 0,
+        bytes: 0,
+        dry_run,
+    };
+    for (id, bytes) in store.metadata_objects()? {
+        if !live.contains(&id) {
+            result.objects += 1;
+            result.bytes += bytes;
+        }
+    }
+    if !dry_run && result.objects > 0 {
+        store.prune_metadata(&live)?;
+    }
+    Ok(result)
 }

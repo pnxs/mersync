@@ -71,6 +71,12 @@ pub fn data_id(bytes: &[u8]) -> Id {
 pub fn file_hasher() -> blake3::Hasher {
     blake3::Hasher::new()
 }
+/// Incremental hasher naming a v2 pack file by its complete contents.
+pub fn pack_hasher() -> blake3::Hasher {
+    let mut h = blake3::Hasher::new();
+    h.update(b"mersync\0pack\0v2\0");
+    h
+}
 pub fn name_valid(name: &str) -> Result<()> {
     if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
         return Err(invalid("unsafe path component"));
@@ -132,6 +138,9 @@ pub struct Entry {
     pub name: String,
     pub kind: Kind,
     pub id: Id,
+    /// Canonical root-relative path of this source hardlink group's first member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardlink: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chunk {
@@ -166,6 +175,8 @@ pub enum Object {
     Snapshot {
         root: Id,
         params: Params,
+        #[serde(default)]
+        hardlinks: bool,
     },
 }
 impl Object {
@@ -218,6 +229,14 @@ impl Object {
                 let mut last: Option<&str> = None;
                 for e in entries {
                     name_valid(&e.name)?;
+                    if let Some(anchor) = &e.hardlink {
+                        if e.kind != Kind::File || anchor.split('/').count() > MAX_DEPTH {
+                            return Err(invalid("invalid hardlink entry"));
+                        }
+                        for component in anchor.split('/') {
+                            name_valid(component)?;
+                        }
+                    }
                     if last.is_some_and(|l| l >= e.name.as_str()) {
                         return Err(invalid("unsorted/duplicate directory entries"));
                     }
@@ -257,6 +276,7 @@ impl Object {
         Ok(())
     }
     fn value(&self) -> Value {
+        let version = self.schema_version();
         let (typ, fields) = match self {
             Self::Directory {
                 metadata,
@@ -270,14 +290,20 @@ impl Object {
                         entries
                             .iter()
                             .map(|e| {
-                                Value::Array(vec![
+                                let mut fields = vec![
                                     Value::Text(e.name.clone()),
                                     Value::UInt(match e.kind {
                                         Kind::Directory => 1,
                                         Kind::File => 2,
                                     }),
                                     id_value(e.id),
-                                ])
+                                ];
+                                if version == 2 {
+                                    fields.push(
+                                        e.hardlink.clone().map(Value::Text).unwrap_or(Value::Null),
+                                    );
+                                }
+                                Value::Array(fields)
                             })
                             .collect(),
                     ),
@@ -323,10 +349,12 @@ impl Object {
                     ),
                 ],
             ),
-            Self::Snapshot { root, params } => (4, vec![id_value(*root), params_value(*params)]),
+            Self::Snapshot { root, params, .. } => {
+                (4, vec![id_value(*root), params_value(*params)])
+            }
         };
         Value::Map(
-            [(0, Value::UInt(1)), (1, Value::UInt(typ))]
+            [(0, Value::UInt(version)), (1, Value::UInt(typ))]
                 .into_iter()
                 .chain(
                     fields
@@ -345,10 +373,14 @@ impl Object {
             return Err(invalid("unknown/missing map key"));
         }
         let mut v = fields.into_iter().map(|(_, v)| v);
-        if uint(v.next().ok_or_else(|| invalid("missing version"))?)? != 1 {
+        let version = uint(v.next().ok_or_else(|| invalid("missing version"))?)?;
+        if !matches!(version, 1 | 2) {
             return Err(invalid("unknown schema version"));
         }
         let typ = uint(v.next().ok_or_else(|| invalid("missing type"))?)?;
+        if version == 2 && !matches!(typ, 1 | 4) {
+            return Err(invalid("unsupported schema version for object type"));
+        }
         let mut next = || v.next().ok_or_else(|| invalid("missing field"));
         let obj = match typ {
             1 => Self::Directory {
@@ -356,7 +388,18 @@ impl Object {
                 entries: array(next()?)?
                     .into_iter()
                     .map(|v| {
-                        let [n, k, id] = fixed::<3>(v)?;
+                        let (n, k, id, hardlink) = if version == 2 {
+                            let [n, k, id, link] = fixed::<4>(v)?;
+                            let link = match link {
+                                Value::Null => None,
+                                Value::Text(s) => Some(s),
+                                _ => return Err(invalid("invalid hardlink anchor")),
+                            };
+                            (n, k, id, link)
+                        } else {
+                            let [n, k, id] = fixed::<3>(v)?;
+                            (n, k, id, None)
+                        };
                         let Value::Text(name) = n else {
                             return Err(invalid("expected name"));
                         };
@@ -369,6 +412,7 @@ impl Object {
                             name,
                             kind,
                             id: parse_id(id)?,
+                            hardlink,
                         })
                     })
                     .collect::<Result<_>>()?,
@@ -413,13 +457,26 @@ impl Object {
             4 => Self::Snapshot {
                 root: parse_id(next()?)?,
                 params: parse_params(next()?)?,
+                hardlinks: version == 2,
             },
             _ => return Err(invalid("unknown object type")),
         };
         if v.next().is_some() {
             return Err(invalid("unknown metadata field"));
         }
+        if obj.schema_version() != version {
+            return Err(invalid("noncanonical schema version"));
+        }
         Ok(obj)
+    }
+    fn schema_version(&self) -> u64 {
+        match self {
+            Self::Snapshot {
+                hardlinks: true, ..
+            } => 2,
+            Self::Directory { entries, .. } if entries.iter().any(|e| e.hardlink.is_some()) => 2,
+            _ => 1,
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -709,13 +766,73 @@ mod tests {
         let o = Object::Snapshot {
             root: Id([7; 32]),
             params: Params::default(),
+            hardlinks: false,
         };
         let b = o.encode().unwrap();
         assert_eq!(Object::decode(&b, o.id().unwrap()).unwrap(), o);
         assert!(Object::decode(&b, Id([0; 32])).is_err());
         let mut bad = b.clone();
-        bad[2] = 2;
+        bad[2] = 3;
         assert!(Object::decode(&bad, hash("snapshot", &bad)).is_err());
+    }
+    #[test]
+    fn hardlink_schema_roundtrips_and_rejects_unsafe_anchors() {
+        let snapshot = Object::Snapshot {
+            root: Id([7; 32]),
+            params: Params::default(),
+            hardlinks: true,
+        };
+        let bytes = snapshot.encode().unwrap();
+        assert_eq!(bytes[2], 2);
+        assert_eq!(
+            Object::decode(&bytes, snapshot.id().unwrap()).unwrap(),
+            snapshot
+        );
+        let entry = Entry {
+            name: "alias".into(),
+            kind: Kind::File,
+            id: Id([8; 32]),
+            hardlink: Some("dir/first".into()),
+        };
+        let directory = Object::Directory {
+            metadata: Metadata::default(),
+            entries: vec![entry.clone()],
+            pages: vec![],
+        };
+        let bytes = directory.encode().unwrap();
+        assert_eq!(bytes[2], 2);
+        assert_eq!(
+            Object::decode(&bytes, directory.id().unwrap()).unwrap(),
+            directory
+        );
+        for anchor in [
+            "",
+            "/absolute",
+            "../escape",
+            "a/../escape",
+            "a//b",
+            "a\\b",
+            "a\0b",
+        ] {
+            let directory = Object::Directory {
+                metadata: Metadata::default(),
+                entries: vec![Entry {
+                    hardlink: Some(anchor.into()),
+                    ..entry.clone()
+                }],
+                pages: vec![],
+            };
+            assert!(directory.encode().is_err());
+        }
+        let directory = Object::Directory {
+            metadata: Metadata::default(),
+            entries: vec![Entry {
+                kind: Kind::Directory,
+                ..entry
+            }],
+            pages: vec![],
+        };
+        assert!(directory.encode().is_err());
     }
     #[test]
     fn paths() {

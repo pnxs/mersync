@@ -5,6 +5,29 @@ use std::{
     io::{Seek, SeekFrom},
 };
 
+#[derive(Default)]
+pub(super) struct MaterializedLinks(BTreeMap<String, (Id, PathBuf)>);
+impl MaterializedLinks {
+    pub(super) fn link(&self, anchor: Option<&str>, id: Id, path: &Path) -> Result<bool> {
+        if let Some((expected, first)) = anchor.and_then(|a| self.0.get(a)) {
+            if *expected != id {
+                return Err(invalid("hardlink group has inconsistent file objects"));
+            }
+            ensure_dir(path.parent().unwrap())?;
+            fs::hard_link(first, path)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    pub(super) fn remember(&mut self, anchor: Option<&str>, id: Id, path: &Path) {
+        if let Some(anchor) = anchor {
+            self.0
+                .entry(anchor.to_owned())
+                .or_insert((id, path.to_owned()));
+        }
+    }
+}
+
 pub fn active_root(output: &Path) -> Result<Option<Id>> {
     let pointer = output.join(".mersync/root");
     if pointer.exists() {
@@ -89,6 +112,32 @@ impl Source for ReuseSource<'_> {
         self.source.latest()
     }
     fn data(&mut self, id: Id, length: u64) -> Result<Vec<u8>> {
+        if let Some(b) = self.local(id, length)? {
+            return Ok(b);
+        }
+        self.source.data(id, length)
+    }
+    fn data_many(&mut self, wanted: &[(Id, u64)]) -> Result<Vec<Vec<u8>>> {
+        let mut out = vec![Vec::new(); wanted.len()];
+        let mut missing = vec![];
+        for (i, &(id, length)) in wanted.iter().enumerate() {
+            match self.local(id, length)? {
+                Some(b) => out[i] = b,
+                None => missing.push(i),
+            }
+        }
+        let fetched = self
+            .source
+            .data_many(&missing.iter().map(|&i| wanted[i]).collect::<Vec<_>>())?;
+        for (i, b) in missing.into_iter().zip(fetched) {
+            out[i] = b;
+        }
+        Ok(out)
+    }
+}
+impl ReuseSource<'_> {
+    /// A chunk read back from the installed predecessor, if it still verifies.
+    fn local(&mut self, id: Id, length: u64) -> Result<Option<Vec<u8>>> {
         if let Some(&(offset, n)) = self.chunks.get(&id)
             && n == length
         {
@@ -97,10 +146,10 @@ impl Source for ReuseSource<'_> {
             self.file.read_exact(&mut b)?;
             if mersync_core::data_id(&b) == id {
                 self.source.reused_data();
-                return Ok(b);
+                return Ok(Some(b));
             }
         }
-        self.source.data(id, length)
+        Ok(None)
     }
 }
 
@@ -148,6 +197,7 @@ fn stage_dir(
     original: &Path,
     stage: &Path,
     depth: usize,
+    links: &mut MaterializedLinks,
 ) -> Result<u64> {
     if depth > MAX_DEPTH {
         return Err(invalid("tree depth limit"));
@@ -164,20 +214,28 @@ fn stage_dir(
         while old_entry.as_ref().is_some_and(|o| o.name < e.name) {
             old_entry = old_dir.as_mut().unwrap().next(source)?;
         }
-        let old = old_entry
+        let old_entry = old_entry
             .as_ref()
             .filter(|o| o.name == e.name && o.kind == e.kind)
-            .map(|o| o.id);
+            .cloned();
+        let old = old_entry.as_ref().map(|o| o.id);
         let p = stage.join(&e.name);
         let original = original.join(&e.name);
         let written = match e.kind {
-            Kind::Directory => stage_dir(source, e.id, old, &original, &p, depth + 1)?,
-            Kind::File if old == Some(e.id) => {
+            Kind::Directory => stage_dir(source, e.id, old, &original, &p, depth + 1, links)?,
+            Kind::File if links.link(e.hardlink.as_deref(), e.id, &p)? => 0,
+            Kind::File
+                if old == Some(e.id)
+                    && old_entry.as_ref().is_some_and(|o| o.hardlink == e.hardlink) =>
+            {
                 fs::hard_link(&original, &p)?;
                 0
             }
             Kind::File => materialize_reusing_file(source, e.id, old, &original, &p)?,
         };
+        if e.kind == Kind::File {
+            links.remember(e.hardlink.as_deref(), e.id, &p);
+        }
         bytes = bytes
             .checked_add(written)
             .ok_or_else(|| invalid("written bytes overflow"))?;
@@ -392,7 +450,15 @@ pub fn sync_snapshot(
         &serde_json::to_vec(&journal).map_err(json_error)?,
     )?;
     source.pending(target)?;
-    let bytes_written = stage_dir(source, root, old_root, &original, &stage, 0)?;
+    let bytes_written = stage_dir(
+        source,
+        root,
+        old_root,
+        &original,
+        &stage,
+        0,
+        &mut MaterializedLinks::default(),
+    )?;
     verify_tree(source, target, &stage)?;
     journal.phase = Phase::Installing;
     atomic_write(
@@ -424,15 +490,23 @@ mod tests {
             let meta = output.join(".mersync");
             fs::create_dir_all(src.join("stable")).unwrap();
             fs::write(src.join("stable/file"), b"same").unwrap();
+            fs::hard_link(src.join("stable/file"), src.join("stable-alias")).unwrap();
             fs::write(src.join("alpha"), b"old").unwrap();
             fs::write(src.join("removed"), b"remove").unwrap();
-            let mut store = mersync_store::Store::new(t.path().join("repo")).unwrap();
-            let a = mersync_publisher::publish(&src, &store, Default::default(), false).unwrap();
+            let repo = mersync_store::Store::new(t.path().join("repo")).unwrap();
+            let a = mersync_publisher::publish(&src, &repo, Default::default(), false).unwrap();
+            let url = format!("file://{}", repo.root.display());
+            let mut store = mersync_transport::UrlSource::new(
+                &url,
+                mersync_store::Store::metadata(&meta).unwrap(),
+                false,
+            )
+            .unwrap();
             sync_snapshot(&mut store, a, &meta, &output).unwrap();
             fs::write(src.join("alpha"), b"new").unwrap();
             fs::remove_file(src.join("removed")).unwrap();
             fs::write(src.join("added"), b"added").unwrap();
-            let b = mersync_publisher::publish(&src, &store, Default::default(), false).unwrap();
+            let b = mersync_publisher::publish(&src, &repo, Default::default(), false).unwrap();
             let old_root = tree::snapshot(&mut store, a).unwrap().0;
             let root = tree::snapshot(&mut store, b).unwrap().0;
             let journal = Journal {
@@ -443,7 +517,16 @@ mod tests {
                 staging: ".staging-interrupted".into(),
             };
             let (stage, backup) = transaction_paths(&meta, &journal).unwrap();
-            stage_dir(&mut store, root, Some(old_root), &output, &stage, 0).unwrap();
+            stage_dir(
+                &mut store,
+                root,
+                Some(old_root),
+                &output,
+                &stage,
+                0,
+                &mut MaterializedLinks::default(),
+            )
+            .unwrap();
             atomic_write(
                 &meta.join("journal.json"),
                 &serde_json::to_vec(&journal).unwrap(),
@@ -475,7 +558,16 @@ mod tests {
             if checkpoint == 6 {
                 fs::remove_file(backup.join("alpha")).unwrap();
             }
+            drop(store);
+            let mut store = mersync_transport::UrlSource::new(
+                &url,
+                mersync_store::Store::metadata(&meta).unwrap(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(store.cache.metadata_refs("pending").unwrap(), vec![b]);
             sync_snapshot(&mut store, b, &meta, &output).unwrap();
+            assert!(store.cache.metadata_refs("pending").unwrap().is_empty());
             assert_eq!(active_root(&output).unwrap(), Some(b));
             verify_tree(&mut store, b, &output).unwrap();
             assert_eq!(fs::read(output.join("alpha")).unwrap(), b"new");

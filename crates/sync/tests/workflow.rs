@@ -77,6 +77,186 @@ fn a_b_c_direct_sync_rollback_and_verify() {
     fs::write(output.join("changed"), b"bad").unwrap();
     assert!(verify_tree(&mut s, a, &output.canonicalize().unwrap()).is_err());
 }
+
+#[test]
+fn preserves_source_hardlinks_and_handles_split_join_removal_and_rollback() {
+    use std::os::unix::fs::MetadataExt;
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("source");
+    let output = t.path().join("output");
+    let state = output.join(".mersync");
+    fs::create_dir_all(src.join("dir")).unwrap();
+    let bytes = vec![7; 2 * 1024 * 1024];
+    fs::write(src.join("a"), &bytes).unwrap();
+    fs::hard_link(src.join("a"), src.join("dir/b")).unwrap();
+    fs::write(src.join("copy"), &bytes).unwrap();
+    fs::write(src.join("empty-a"), b"").unwrap();
+    fs::hard_link(src.join("empty-a"), src.join("empty-b")).unwrap();
+    fs::write(t.path().join("external"), &bytes).unwrap();
+    fs::hard_link(t.path().join("external"), src.join("external-only")).unwrap();
+    let mut store = Store::new(t.path().join("repo")).unwrap();
+    let a = publish_root(&src, &store);
+    assert!(matches!(
+        store.object(a).unwrap(),
+        Object::Snapshot {
+            hardlinks: true,
+            ..
+        }
+    ));
+    let first = sync_snapshot(&mut store, a, &state, &output).unwrap();
+    assert_eq!(first.bytes_written, 3 * bytes.len() as u64);
+    let inode = |path: &str| {
+        let m = fs::metadata(output.join(path)).unwrap();
+        (m.dev(), m.ino())
+    };
+    assert_eq!(inode("a"), inode("dir/b"));
+    assert_eq!(inode("empty-a"), inode("empty-b"));
+    assert_ne!(inode("a"), inode("copy"));
+    assert_ne!(inode("a"), inode("external-only"));
+    assert_eq!(fs::metadata(output.join("a")).unwrap().nlink(), 2);
+    assert_eq!(
+        fs::metadata(output.join("external-only")).unwrap().nlink(),
+        1
+    );
+    verify_tree(&mut store, a, &output).unwrap();
+
+    fs::write(src.join("a"), b"updated").unwrap();
+    let b = publish_root(&src, &store);
+    let updated = sync_snapshot(&mut store, b, &state, &output).unwrap();
+    assert_eq!(updated.bytes_written, 7);
+    assert_eq!(inode("a"), inode("dir/b"));
+    assert_eq!(fs::read(output.join("dir/b")).unwrap(), b"updated");
+    fs::remove_file(src.join("dir/b")).unwrap();
+    fs::write(src.join("dir/b"), b"updated").unwrap();
+    let split = publish_root(&src, &store);
+    let split_changes = changes(&mut store, b, split);
+    assert_eq!(
+        split_changes
+            .iter()
+            .filter(|c| c.kind == Kind::File)
+            .count(),
+        2
+    );
+    assert!(
+        split_changes
+            .iter()
+            .filter(|c| c.kind == Kind::File)
+            .all(|c| c.old == c.new && c.hardlink.is_none())
+    );
+    sync_snapshot(&mut store, split, &state, &output).unwrap();
+    assert_ne!(inode("a"), inode("dir/b"));
+    verify_tree(&mut store, split, &output).unwrap();
+    fs::remove_file(src.join("dir/b")).unwrap();
+    fs::hard_link(src.join("a"), src.join("dir/b")).unwrap();
+    let joined = publish_root(&src, &store);
+    assert_eq!(joined, b);
+    sync_snapshot(&mut store, joined, &state, &output).unwrap();
+    assert_eq!(inode("a"), inode("dir/b"));
+    fs::remove_file(src.join("a")).unwrap();
+    let removed = publish_root(&src, &store);
+    sync_snapshot(&mut store, removed, &state, &output).unwrap();
+    assert!(!output.join("a").exists());
+    assert_eq!(fs::metadata(output.join("dir/b")).unwrap().nlink(), 1);
+    sync_snapshot(&mut store, a, &state, &output).unwrap();
+    assert_eq!(inode("a"), inode("dir/b"));
+    assert_eq!(fs::read(output.join("dir/b")).unwrap(), bytes);
+    verify_tree(&mut store, a, &output).unwrap();
+
+    // Same bytes in a copied alias still break the declared relationship.
+    fs::remove_file(output.join("dir/b")).unwrap();
+    fs::copy(output.join("a"), output.join("dir/b")).unwrap();
+    assert!(verify_tree(&mut store, a, &output).is_err());
+    fs::remove_file(output.join("dir/b")).unwrap();
+    fs::hard_link(output.join("a"), output.join("dir/b")).unwrap();
+    fs::remove_file(output.join("copy")).unwrap();
+    fs::hard_link(output.join("a"), output.join("copy")).unwrap();
+    assert!(verify_tree(&mut store, a, &output).is_err());
+}
+
+#[test]
+fn incremental_packages_record_topology_only_changes_and_link_payloads() {
+    use std::os::unix::fs::MetadataExt;
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("source");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a"), b"same").unwrap();
+    fs::write(src.join("b"), b"same").unwrap();
+    fs::write(src.join("c"), b"same").unwrap();
+    let mut store = Store::new(t.path().join("repo")).unwrap();
+    let baseline = publish_root(&src, &store);
+    for name in ["b", "c"] {
+        fs::remove_file(src.join(name)).unwrap();
+        fs::hard_link(src.join("a"), src.join(name)).unwrap();
+    }
+    let linked = publish_root(&src, &store);
+    let state = t.path().join("state");
+    let package = t.path().join("package");
+    let report = package.join("changes.json");
+    let result =
+        export_incremental(&mut store, baseline, linked, &state, &package, &report).unwrap();
+    assert_eq!(result.bytes_written, 4);
+    assert_eq!(
+        fs::metadata(package.join("files/a")).unwrap().ino(),
+        fs::metadata(package.join("files/c")).unwrap().ino()
+    );
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(json["version"], 2);
+    assert_eq!(json["changes"].as_array().unwrap().len(), 3);
+    assert!(
+        json["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["old"] == c["new"] && c["hardlink"] == "a")
+    );
+    export_incremental(&mut store, baseline, linked, &state, &package, &report).unwrap();
+    fs::remove_file(package.join("files/b")).unwrap();
+    fs::copy(package.join("files/a"), package.join("files/b")).unwrap();
+    assert!(export_incremental(&mut store, baseline, linked, &state, &package, &report).is_err());
+    // An added alias refers to an unchanged anchor without exporting that anchor.
+    fs::hard_link(src.join("a"), src.join("d")).unwrap();
+    let added = publish_root(&src, &store);
+    let package = t.path().join("added-alias");
+    let report = package.join("changes.json");
+    export_incremental(&mut store, linked, added, &state, &package, &report).unwrap();
+    assert!(!package.join("files/a").exists());
+    assert_eq!(fs::read(package.join("files/d")).unwrap(), b"same");
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(json["changes"][0]["path"], "d");
+    assert_eq!(json["changes"][0]["hardlink"], "a");
+}
+
+#[test]
+fn hardlinks_cross_directory_pages_and_need_not_visit_the_anchor_first() {
+    use std::os::unix::fs::MetadataExt;
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("source");
+    let output = t.path().join("output");
+    fs::create_dir_all(src.join("dir")).unwrap();
+    fs::write(src.join("dir/file"), vec![7; 1024]).unwrap();
+    fs::hard_link(src.join("dir/file"), src.join("dir-")).unwrap();
+    for i in 0..140 {
+        fs::hard_link(src.join("dir/file"), src.join(format!("z{i:03}"))).unwrap();
+    }
+    fs::copy(src.join("dir/file"), src.join("independent")).unwrap();
+    let mut store = Store::new(t.path().join("repo")).unwrap();
+    let root = publish_root(&src, &store);
+    let result = sync_snapshot(&mut store, root, &output.join(".mersync"), &output).unwrap();
+    assert_eq!(result.bytes_written, 2048);
+    let original = fs::metadata(output.join("dir/file")).unwrap();
+    assert_eq!(original.nlink(), 142);
+    for path in ["dir-", "z000", "z139"] {
+        assert_eq!(
+            fs::metadata(output.join(path)).unwrap().ino(),
+            original.ino()
+        );
+    }
+    assert_ne!(
+        fs::metadata(output.join("independent")).unwrap().ino(),
+        original.ino()
+    );
+    verify_tree(&mut store, root, &output).unwrap();
+}
 #[test]
 fn incremental_files_deletions_empty_dirs_and_kind_changes() {
     let (t, src, mut s) = setup();
@@ -443,6 +623,7 @@ fn gc_handles_partial_import_metadata_and_refuses_pending_snapshots() {
         .put_object(&Object::Snapshot {
             root: Id([3; 32]),
             params: Params::default(),
+            hardlinks: false,
         })
         .unwrap();
     s.retain(root, false).unwrap();

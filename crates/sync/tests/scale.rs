@@ -19,6 +19,7 @@ impl Source for Million {
             1 | 2 => Object::Snapshot {
                 root: id(n + 2),
                 params: Params::default(),
+                hardlinks: false,
             },
             3 | 4 => Object::Directory {
                 metadata: Metadata::default(),
@@ -34,6 +35,7 @@ impl Source for Million {
                     .map(|d| Entry {
                         name: format!("d{d:04}"),
                         kind: Kind::Directory,
+                        hardlink: None,
                         id: id(if new && d < 100 { 20000 + d } else { 10000 + d }),
                     })
                     .collect();
@@ -68,6 +70,7 @@ impl Source for Million {
                     .map(|f| Entry {
                         name: format!("f{f:04}"),
                         kind: Kind::File,
+                        hardlink: None,
                         id: id(if new && f == 0 { 999 } else { 888 }),
                     })
                     .collect();

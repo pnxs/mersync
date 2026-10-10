@@ -39,6 +39,39 @@ fn publish_diff_inspect_gc_and_help() {
 }
 
 #[test]
+fn file_url_preserves_hardlinks_without_linking_identical_independent_files() {
+    use std::os::unix::fs::MetadataExt;
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("source");
+    let repo = t.path().join("repo");
+    let output = t.path().join("output");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    fs::write(src.join("original"), vec![7; 1024 * 1024]).unwrap();
+    fs::hard_link(src.join("original"), src.join("nested/alias")).unwrap();
+    fs::copy(src.join("original"), src.join("independent")).unwrap();
+    let published = run(&[
+        "publish",
+        "--source",
+        src.to_str().unwrap(),
+        "--store",
+        repo.to_str().unwrap(),
+    ]);
+    let root = published["root"].as_str().unwrap();
+    let inspected = run(&["inspect", "--store", repo.to_str().unwrap(), root]);
+    assert_eq!(inspected["hardlinks"], true);
+    let url = format!("file://{}", repo.to_str().unwrap());
+    let result = run(&["sync", "--url", &url, "--output", output.to_str().unwrap()]);
+    assert_eq!(result["result"]["bytes_written"], 2 * 1024 * 1024);
+    let original = fs::metadata(output.join("original")).unwrap();
+    let alias = fs::metadata(output.join("nested/alias")).unwrap();
+    let independent = fs::metadata(output.join("independent")).unwrap();
+    assert_eq!(original.ino(), alias.ino());
+    assert_ne!(original.ino(), independent.ino());
+    assert_eq!(original.nlink(), 2);
+    run(&["verify", "--output", output.to_str().unwrap()]);
+}
+
+#[test]
 fn file_url_sync_update_rollback_and_incremental_export() {
     use std::os::unix::fs::MetadataExt;
     let t = tempfile::tempdir().unwrap();
@@ -106,23 +139,31 @@ fn file_url_sync_update_rollback_and_incremental_export() {
     assert_eq!(sync(to)["result"]["unchanged"], true);
     sync(from);
     assert_eq!(fs::read(output.join("hello")).unwrap(), b"old");
-    let cache = mersync_store::Store::new(output.join(".mersync/cache")).unwrap();
+    let cache = mersync_store::Store::metadata(output.join(".mersync")).unwrap();
     let mut metadata_bytes = 0u64;
-    for prefix in fs::read_dir(cache.root.join("v1/objects")).unwrap() {
-        let prefix = prefix.unwrap();
-        for e in fs::read_dir(prefix.path()).unwrap() {
-            let e = e.unwrap();
-            let id = format!(
-                "{}{}",
-                prefix.file_name().to_str().unwrap(),
-                e.file_name().to_str().unwrap()
-            )
-            .parse()
-            .unwrap();
-            cache.object(id).unwrap(); // Every persisted object is metadata, never a content chunk.
-            metadata_bytes += e.metadata().unwrap().len();
-        }
+    for (id, bytes) in cache.metadata_objects().unwrap() {
+        cache.object(id).unwrap(); // Only metadata is persisted.
+        metadata_bytes += bytes;
     }
+    assert!(!output.join(".mersync/cache").exists());
+    assert!(output.join(".mersync/metadata.db").is_file());
+    let state_names: std::collections::BTreeSet<_> = fs::read_dir(output.join(".mersync"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        state_names,
+        [
+            "metadata.db",
+            "metadata.lock",
+            "root",
+            "output.json",
+            "lock"
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    );
     assert!(metadata_bytes < big.len() as u64 / 100);
     for entry in fs::read_dir(&output).unwrap() {
         let name = entry.unwrap().file_name();
@@ -175,8 +216,11 @@ fn migrates_legacy_generations_and_removes_cached_content() {
     let output = t.path().join("installed");
     fs::create_dir(&src).unwrap();
     fs::write(src.join("data"), vec![7; 1024 * 1024]).unwrap();
+    // The simulated legacy client cache mirrors the v1 per-object layout.
     let published = run(&[
         "publish",
+        "--format",
+        "v1",
         "--source",
         src.to_str().unwrap(),
         "--store",
@@ -225,19 +269,10 @@ fn migrates_legacy_generations_and_removes_cached_content() {
         .into_iter()
         .collect()
     );
-    for prefix in fs::read_dir(cache.root.join("v1/objects")).unwrap() {
-        let prefix = prefix.unwrap();
-        for e in fs::read_dir(prefix.path()).unwrap() {
-            let e = e.unwrap();
-            let id = format!(
-                "{}{}",
-                prefix.file_name().to_str().unwrap(),
-                e.file_name().to_str().unwrap()
-            )
-            .parse()
-            .unwrap();
-            cache.object(id).unwrap();
-        }
+    assert!(!cache.root.exists());
+    let cache = mersync_store::Store::metadata(output.join(".mersync")).unwrap();
+    for (id, _) in cache.metadata_objects().unwrap() {
+        cache.object(id).unwrap();
     }
     run(&["verify", "--output", output.to_str().unwrap()]);
     run(&["gc", "--store", cache.root.to_str().unwrap(), "--apply"]);
@@ -293,14 +328,26 @@ fn sync_with_local_state_and_discover_from_subdirectory() {
                     }
                     let request = String::from_utf8(request).unwrap();
                     let path = request.split_whitespace().nth(1).unwrap();
-                    let body = fs::read(repo.join(path.trim_start_matches('/'))).unwrap();
+                    let Ok(body) = fs::read(repo.join(path.trim_start_matches('/'))) else {
+                        write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        continue;
+                    };
+                    // Packs are read with single byte ranges, as nginx serves them.
+                    let range = request.lines().find_map(|l| {
+                        let (a, b) = l.strip_prefix("range: bytes=")?.split_once('-')?;
+                        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
+                    });
+                    let (status, body) = match range {
+                        Some((a, b)) => ("206 Partial Content", &body[a..=b]),
+                        None => ("200 OK", &body[..]),
+                    };
                     write!(
                         stream,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     )
                     .unwrap();
-                    stream.write_all(&body).unwrap();
+                    stream.write_all(body).unwrap();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5))
@@ -346,7 +393,8 @@ fn sync_with_local_state_and_discover_from_subdirectory() {
     );
     let result: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
     assert_eq!(result["result"]["unchanged"], true);
-    assert!(output.join(".mersync/cache/v1/objects").is_dir());
+    assert!(output.join(".mersync/metadata.db").is_file());
+    assert!(!output.join(".mersync/cache").exists());
     assert!(output.join(".mersync/output.json").is_file());
     assert!(!output.join(".mersync/journal.json").exists());
     assert_eq!(fs::read(output.join("hello")).unwrap(), b"hello");

@@ -6,9 +6,10 @@ use mersync_store::{atomic_write, bounded_read, ensure_dir, lock, sync_dir, uniq
 use mersync_transport::Source;
 pub use snapshot::{SyncResult, active_root, sync_snapshot};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 use tree::{Change, Directory, Operation};
@@ -43,6 +44,9 @@ fn file_object(source: &mut dyn Source, id: Id) -> Result<(u64, Id, Option<Id>, 
         _ => Err(invalid("expected File")),
     }
 }
+/// Chunk bytes requested together while reconstructing a file; bounds client RAM.
+const FETCH_WINDOW: u64 = 8 * 1024 * 1024;
+const FETCH_CHUNKS: usize = 1024;
 pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<u64> {
     let (size, digest, root, metadata) = file_object(source, id)?;
     ensure_dir(path.parent().unwrap())?;
@@ -50,6 +54,17 @@ pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<
     let mut hash = mersync_core::file_hasher();
     let mut written = 0u64;
     if let Some(root) = root {
+        // Chunks are fetched in bounded windows so sources can coalesce requests.
+        let mut window: Vec<(Id, u64)> = vec![];
+        let mut pending = 0u64;
+        let mut flush = |source: &mut dyn Source, window: &mut Vec<(Id, u64)>| -> Result<()> {
+            for b in source.data_many(window)? {
+                f.write_all(&b)?;
+                hash.update(&b);
+            }
+            window.clear();
+            Ok(())
+        };
         let (bytes, _) = tree::chunks(source, root, |source, id, n| {
             written = written
                 .checked_add(n)
@@ -57,11 +72,15 @@ pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<
             if written > size {
                 return Err(invalid("chunk tree exceeds file size"));
             }
-            let b = source.data(id, n)?;
-            f.write_all(&b)?;
-            hash.update(&b);
+            window.push((id, n));
+            pending += n;
+            if pending >= FETCH_WINDOW || window.len() >= FETCH_CHUNKS {
+                flush(source, &mut window)?;
+                pending = 0;
+            }
             Ok(())
         })?;
+        flush(source, &mut window)?;
         if bytes != size {
             return Err(invalid("chunk tree total/file length mismatch"));
         }
@@ -113,7 +132,75 @@ fn check_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn check_dir(source: &mut dyn Source, id: Id, path: &Path, depth: usize) -> Result<()> {
+#[derive(Default)]
+struct HardlinkCheck {
+    groups: BTreeMap<String, (Id, (u64, u64), String, usize)>,
+    inodes: BTreeMap<(u64, u64), String>,
+}
+impl HardlinkCheck {
+    fn observe(
+        &mut self,
+        anchor: Option<&str>,
+        id: Id,
+        relative: &str,
+        path: &Path,
+    ) -> Result<bool> {
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_file() {
+            return Err(invalid("hardlink member is not a regular file"));
+        }
+        let inode = (metadata.dev(), metadata.ino());
+        if metadata.nlink() > 1 {
+            let identity = match anchor {
+                Some(a) => format!("group:{a}"),
+                None => format!("file:{relative}"),
+            };
+            if let Some(previous) = self.inodes.insert(inode, identity.clone())
+                && previous != identity
+            {
+                return Err(invalid("unexpected hardlink between independent files"));
+            }
+        }
+        if let Some(anchor) = anchor {
+            if let Some((expected_id, expected_inode, first, count)) = self.groups.get_mut(anchor) {
+                if *expected_id != id || *expected_inode != inode {
+                    return Err(invalid(
+                        "hardlink group does not share its expected file inode",
+                    ));
+                }
+                if relative < first.as_str() {
+                    *first = relative.to_owned();
+                }
+                *count += 1;
+                return Ok(false);
+            }
+            self.groups
+                .insert(anchor.to_owned(), (id, inode, relative.to_owned(), 1));
+        }
+        Ok(true)
+    }
+    fn finish(&self, advertised: bool) -> Result<()> {
+        if advertised == self.groups.is_empty() {
+            return Err(invalid(
+                "snapshot hardlink capability does not match its tree",
+            ));
+        }
+        for (anchor, (_, _, first, count)) in &self.groups {
+            if anchor != first || *count < 2 {
+                return Err(invalid("invalid hardlink group anchor/membership"));
+            }
+        }
+        Ok(())
+    }
+}
+fn check_dir(
+    source: &mut dyn Source,
+    id: Id,
+    path: &Path,
+    depth: usize,
+    prefix: &str,
+    links: &mut HardlinkCheck,
+) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(invalid("tree depth limit"));
     }
@@ -134,10 +221,19 @@ fn check_dir(source: &mut dyn Source, id: Id, path: &Path, depth: usize) -> Resu
             return Err(invalid("snapshot root contains reserved .mersync entry"));
         }
         expected += 1;
-        let p = path.join(e.name);
+        let p = path.join(&e.name);
+        let relative = if prefix.is_empty() {
+            e.name.clone()
+        } else {
+            format!("{prefix}/{}", e.name)
+        };
         match e.kind {
-            Kind::Directory => check_dir(source, e.id, &p, depth + 1)?,
-            Kind::File => check_file(source, e.id, &p)?,
+            Kind::Directory => check_dir(source, e.id, &p, depth + 1, &relative, links)?,
+            Kind::File => {
+                if links.observe(e.hardlink.as_deref(), e.id, &relative, &p)? {
+                    check_file(source, e.id, &p)?;
+                }
+            }
         }
     }
     let actual = fs::read_dir(path)?.try_fold(0, |n, e| {
@@ -153,8 +249,15 @@ fn check_dir(source: &mut dyn Source, id: Id, path: &Path, depth: usize) -> Resu
     Ok(())
 }
 pub fn verify_tree(source: &mut dyn Source, target: Id, path: &Path) -> Result<()> {
-    let (root, _) = tree::snapshot(source, target)?;
-    check_dir(source, root, path, 0)
+    let Object::Snapshot {
+        root, hardlinks, ..
+    } = source.object(target)?
+    else {
+        return Err(invalid("expected Snapshot"));
+    };
+    let mut links = HardlinkCheck::default();
+    check_dir(source, root, path, 0, "", &mut links)?;
+    links.finish(hardlinks)
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
@@ -213,6 +316,8 @@ pub fn export_incremental(
     }
     tree::snapshot(source, from)?;
     tree::snapshot(source, to)?;
+    let version = tree::report_version(source, from, to)?;
+    tree::validate_hardlink_groups(source, to)?;
     source.retain(from, false)?;
     source.retain(to, false)?;
     if output.exists() {
@@ -254,6 +359,7 @@ pub fn export_incremental(
         w.flush()?;
         drop(w);
         let mut bytes = 0u64;
+        let mut links = snapshot::MaterializedLinks::default();
         for line in BufReader::new(File::open(&spool)?).lines() {
             let c: Change = serde_json::from_str(&line?).map_err(json_error)?;
             if c.operation != Operation::Delete {
@@ -261,6 +367,10 @@ pub fn export_incremental(
                 match c.kind {
                     Kind::Directory => ensure_dir(&path)?,
                     Kind::File => {
+                        let id = c.new.ok_or_else(|| invalid("missing target file"))?;
+                        if links.link(c.hardlink.as_deref(), id, &path)? {
+                            continue;
+                        }
                         bytes = bytes
                             .checked_add(if let Some(installed) = &installed {
                                 snapshot::materialize_reusing_file(
@@ -278,6 +388,7 @@ pub fn export_incremental(
                                 )?
                             })
                             .ok_or_else(|| invalid("written bytes overflow"))?;
+                        links.remember(c.hardlink.as_deref(), id, &path);
                     }
                 }
             }
@@ -287,7 +398,7 @@ pub fn export_incremental(
         let mut w = BufWriter::new(File::create(&report)?);
         write!(
             w,
-            "{{\"version\":1,\"from\":\"{from}\",\"to\":\"{to}\",\"changes\":["
+            "{{\"version\":{version},\"from\":\"{from}\",\"to\":\"{to}\",\"changes\":["
         )?;
         for (i, line) in BufReader::new(File::open(&spool)?).lines().enumerate() {
             if i > 0 {
@@ -335,6 +446,7 @@ fn verify_package(
     path: &Path,
     report: &Path,
 ) -> Result<ExportResult> {
+    let version = tree::report_version(source, from, to)?;
     if !fs::symlink_metadata(path)?.is_dir() || !fs::symlink_metadata(path.join("files"))?.is_dir()
     {
         return Err(invalid("package must contain real directories"));
@@ -359,8 +471,9 @@ fn verify_package(
         let mut w = BufWriter::new(File::create(&temp)?);
         write!(
             w,
-            "{{\"version\":1,\"from\":\"{from}\",\"to\":\"{to}\",\"changes\":["
+            "{{\"version\":{version},\"from\":\"{from}\",\"to\":\"{to}\",\"changes\":["
         )?;
+        let mut links = HardlinkCheck::default();
         for (i, line) in BufReader::new(File::open(&spool)?).lines().enumerate() {
             let line = line?;
             let c: Change = serde_json::from_str(&line).map_err(json_error)?;
@@ -375,7 +488,9 @@ fn verify_package(
                         let marker = layout.join(&c.path);
                         ensure_dir(marker.parent().unwrap())?;
                         File::create(marker)?;
-                        check_file(source, c.new.unwrap(), &p)?;
+                        if links.observe(c.hardlink.as_deref(), c.new.unwrap(), &c.path, &p)? {
+                            check_file(source, c.new.unwrap(), &p)?;
+                        }
                     }
                     Kind::Directory => {
                         ensure_dir(&layout.join(&c.path))?;

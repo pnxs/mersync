@@ -3,10 +3,27 @@ use mersync_transport::Source;
 use std::collections::VecDeque;
 
 pub fn snapshot(source: &mut dyn Source, id: Id) -> Result<(Id, Params)> {
+    let (root, params, _) = snapshot_details(source, id)?;
+    Ok((root, params))
+}
+fn snapshot_details(source: &mut dyn Source, id: Id) -> Result<(Id, Params, bool)> {
     match source.object(id)? {
-        Object::Snapshot { root, params } => Ok((root, params)),
+        Object::Snapshot {
+            root,
+            params,
+            hardlinks,
+        } => Ok((root, params, hardlinks)),
         _ => Err(invalid("expected Snapshot")),
     }
+}
+/// Children of a directory page are usually needed together; let the source batch them.
+fn prefetch(source: &mut dyn Source, entries: &[Entry], pages: &[Id]) {
+    let ids: Vec<Id> = entries
+        .iter()
+        .map(|e| e.id)
+        .chain(pages.iter().copied())
+        .collect();
+    source.prefetch(&ids);
 }
 struct Frame {
     id: Id,
@@ -27,6 +44,7 @@ impl Directory {
                 entries,
                 pages,
             } => {
+                prefetch(source, &entries, &pages);
                 frames.push(Frame {
                     id,
                     entries: entries.into(),
@@ -67,6 +85,7 @@ impl Directory {
                         if metadata != Metadata::default() {
                             return Err(invalid("page metadata must be neutral"));
                         }
+                        prefetch(source, &entries, &pages);
                         self.frames.push(Frame {
                             id,
                             entries: entries.into(),
@@ -97,16 +116,19 @@ pub struct Change {
     pub new: Option<Id>,
     pub size: Option<u64>,
     pub digest: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardlink: Option<String>,
 }
 fn record(
     source: &mut dyn Source,
     operation: Operation,
     path: &str,
     kind: Kind,
-    old: Option<Id>,
-    new: Option<Id>,
+    ids: (Option<Id>, Option<Id>),
+    hardlink: Option<String>,
     emit: &mut dyn FnMut(Change) -> Result<()>,
 ) -> Result<()> {
+    let (old, new) = ids;
     let (size, digest) = if let (Kind::File, Some(id)) = (kind, new) {
         match source.object(id)? {
             Object::File { size, digest, .. } => (Some(size), Some(digest)),
@@ -123,6 +145,7 @@ fn record(
         new,
         size,
         digest,
+        hardlink,
     })
 }
 fn subtree(
@@ -146,8 +169,8 @@ fn subtree(
         op,
         path,
         e.kind,
-        (!add).then_some(e.id),
-        add.then_some(e.id),
+        ((!add).then_some(e.id), add.then_some(e.id)),
+        if add { e.hardlink.clone() } else { None },
         emit,
     )?;
     if e.kind == Kind::Directory {
@@ -187,8 +210,8 @@ fn compare(
             Operation::Update,
             prefix,
             Kind::Directory,
-            Some(old),
-            Some(new),
+            (Some(old), Some(new)),
+            None,
             emit,
         )?;
     }
@@ -221,7 +244,7 @@ fn compare(
                 if left.kind != right.kind {
                     subtree(source, &left, &p, false, depth + 1, emit)?;
                     subtree(source, &right, &p, true, depth + 1, emit)?;
-                } else if left.id != right.id {
+                } else if left.id != right.id || left.hardlink != right.hardlink {
                     if left.kind == Kind::Directory {
                         compare(source, left.id, right.id, &p, depth + 1, emit)?;
                     } else {
@@ -230,8 +253,8 @@ fn compare(
                             Operation::Update,
                             &p,
                             Kind::File,
-                            Some(left.id),
-                            Some(right.id),
+                            (Some(left.id), Some(right.id)),
+                            right.hardlink.clone(),
                             emit,
                         )?;
                     }
@@ -257,8 +280,80 @@ pub fn diff(
     mut emit: impl FnMut(Change) -> Result<()>,
 ) -> Result<()> {
     let (a, _) = snapshot(source, old)?;
-    let (b, _) = snapshot(source, new)?;
-    compare(source, a, b, "", 0, &mut emit)
+    let (b, _, hardlinks) = snapshot_details(source, new)?;
+    compare(source, a, b, "", 0, &mut |c| {
+        if c.hardlink.is_some() && !hardlinks {
+            return Err(invalid("snapshot does not advertise its hardlink entries"));
+        }
+        emit(c)
+    })
+}
+
+pub fn report_version(source: &mut dyn Source, from: Id, to: Id) -> Result<u64> {
+    let mut version = 1;
+    for id in [from, to] {
+        match source.object(id)? {
+            Object::Snapshot {
+                hardlinks: true, ..
+            } => version = 2,
+            Object::Snapshot { .. } => {}
+            _ => return Err(invalid("expected Snapshot")),
+        }
+    }
+    Ok(version)
+}
+
+pub fn validate_hardlink_groups(source: &mut dyn Source, target: Id) -> Result<()> {
+    use std::collections::BTreeMap;
+    let Object::Snapshot {
+        root, hardlinks, ..
+    } = source.object(target)?
+    else {
+        return Err(invalid("expected Snapshot"));
+    };
+    if !hardlinks {
+        return Ok(());
+    }
+    type Groups = BTreeMap<String, (Id, String, usize)>;
+    fn walk(
+        source: &mut dyn Source,
+        id: Id,
+        prefix: &str,
+        depth: usize,
+        groups: &mut Groups,
+    ) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(invalid("tree depth limit"));
+        }
+        let mut d = Directory::new(source, id)?;
+        while let Some(e) = d.next(source)? {
+            let path = join(prefix, &e.name);
+            if e.kind == Kind::Directory {
+                walk(source, e.id, &path, depth + 1, groups)?;
+            } else if let Some(anchor) = e.hardlink {
+                let g = groups.entry(anchor).or_insert((e.id, path.clone(), 0));
+                if g.0 != e.id {
+                    return Err(invalid("hardlink group has inconsistent file objects"));
+                }
+                if path < g.1 {
+                    g.1 = path;
+                }
+                g.2 += 1;
+            }
+        }
+        Ok(())
+    }
+    let mut groups = Groups::new();
+    walk(source, root, "", 0, &mut groups)?;
+    if groups.is_empty() {
+        return Err(invalid("snapshot advertises hardlinks without any groups"));
+    }
+    for (anchor, (_, first, count)) in groups {
+        if anchor != first || count < 2 {
+            return Err(invalid("invalid hardlink group anchor/membership"));
+        }
+    }
+    Ok(())
 }
 
 pub fn chunks(

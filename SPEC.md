@@ -8,7 +8,7 @@ Primary goals: minimize network traffic and HTTP requests, bound client RAM, sup
 
 ## 2. Scope and non-goals
 
-MVP supports regular files, directories, executable bits and basic timestamps if enabled; add symlinks only after validating safe handling. Preserve paths, file bytes, and selected metadata. Exclude ownership, ACLs, xattrs, device nodes, sockets, hardlink preservation, live writable database snapshots, FUSE, Parquet-specific processing, binary in-place patching, remote writes by clients, and server-side on-demand delta generation.
+MVP supports regular files, directories, executable bits and basic timestamps if enabled; add symlinks only after validating safe handling. Preserve paths, file bytes, selected metadata, and source hardlink relationships within the published tree. Keep identical independent files independent. Exclude ownership, ACLs, xattrs, device nodes, sockets, live writable database snapshots, FUSE, Parquet-specific processing, binary in-place patching, remote writes by clients, and server-side on-demand delta generation.
 
 The producer MUST publish a consistent input tree: either quiesce writes, use a filesystem snapshot, or otherwise guarantee files do not change during publication. Reject changed files detected during scanning.
 
@@ -33,6 +33,7 @@ Use stable Rust; minimize dependencies. Prefer `blake3`, `serde`, `ciborium` or 
 - Verify canonical bytes and object digest on receipt before accepting objects.
 - Object types: `Directory`, `File`, `ChunkListNode`, `DataChunk`, `Snapshot`.
 - Every object stores or implies a type and schema version; reject unknown versions. Use explicit length limits and depth limits when decoding untrusted metadata.
+- Hardlink groups are committed into directory entries using their smallest root-relative member path as a deterministic anchor; do not serialize machine-specific inode numbers. Snapshot and linked-directory metadata use schema v2 while ordinary metadata retains v1. Support existing snapshots; old clients must reject v2 snapshots.
 - The snapshot root hash identifies a `Snapshot` object containing the root directory hash and relevant format parameters; this commits to the complete tree. Snapshots are immutable.
 
 ## 5. Merkle filesystem model
@@ -48,7 +49,7 @@ Use stable Rust; minimize dependencies. Prefer `blake3`, `serde`, `ciborium` or 
 
 ## 6. Streaming Buzhash chunking
 
-Implement rolling Buzhash with a fixed published 256-entry table of pseudorandom 64-bit constants, a 64-byte window, and a documented rolling recurrence. The table and algorithm are part of the versioned wire format; changing either creates a new chunker ID.
+Implement rolling Buzhash with a fixed published 256-entry table of pseudorandom 64-bit constants, a 64-byte window, and a documented rolling recurrence. Implementations may skip computation that cannot affect a boundary, but must produce exactly the boundaries of the byte-at-a-time recurrence. The table and algorithm are part of the versioned wire format; changing either creates a new chunker ID.
 
 Default target average chunk size: 64 KiB; minimum 16 KiB; maximum 256 KiB. Make these configurable at publication time, with validated limits, and persist them in file metadata. After minimum size, create a boundary when `(rolling_hash & ((1 << mask_bits) - 1)) == 0`; force a boundary at maximum size. Finalize the trailing chunk. Define explicitly whether the rolling window resets at boundaries (choose and document; default: continuous rolling state across the file) and include that rule in the chunker version.
 
@@ -56,17 +57,29 @@ Process files as streams; never load entire files into RAM. Content chunks are i
 
 ## 7. Immutable object store
 
-Layout example:
+Layout v1 (one file per object):
 ```
 v1/objects/<first-two-hex>/<remaining-hex>
 v1/refs/latest           # atomic published pointer: lowercase root hash + newline
 ```
 
+Layout v2 (packs; the default for new stores):
+```
+v2/refs/latest           # atomic published pointer: lowercase root hash + newline
+v2/refs/indexes          # live index IDs, one lowercase hash + newline each, sorted
+v2/packs/<pack>.pack     # concatenated object bytes; <pack> = BLAKE3("mersync\0pack\0v2\0" || bytes)
+v2/packs/<index>.idx     # object locations; <index> = object-style hash with tag "pack-index"
+```
+
+- A store has exactly one layout. Object IDs, canonical encodings and snapshot roots are identical in both, so the same source publishes the same root to either layout.
+- v2 index: `"MSYNCIX2" | pack count u32 | (pack ID, pack length u64)* | entry count u64 | (object ID, pack ordinal u32, offset u64, length u32)*`, big-endian, with packs and entries strictly sorted by ID. Reject a wrong name, a malformed table, a zero or oversized length, or a range outside the pack. At most 1,048,576 entries per index and per pack, and at most 1 GiB per pack.
+- v2 publication order: fsync the pack and rename it to its content name; write and fsync the index; fsync `v2/packs`; atomically replace `v2/refs/indexes`; then write the retained root and `latest`. Indexes below 65,536 entries are merged in tiers: when eight share a tier (`floor(log8(entries))`), they are replaced by one index. Pack bytes are never copied for this. Merged indexes are deleted after the new list is durable.
+- v2 GC rewrites packs that contain unreachable objects, consolidates once 16 packs hold less than 64 MiB each, publishes a fresh index set, and only then deletes unreferenced packs and indexes.
 - The store directory is the HTTP document root. Snapshot objects use the same sharded object paths as all other objects; no separate snapshot endpoint or dynamic URL rewriting is required. Keep temporary files, locks, journals, and private state outside the served `v1/` tree, and disable directory listings.
 - Writes: stream to a unique temp file, hash while writing, fsync temp file, atomic rename/link into place, fsync containing directory where required.
-- Never overwrite a different existing object at the same hash; verify existing object before reuse when integrity is uncertain.
+- Never overwrite a different existing object at the same hash. By default, publishers read existing objects back and compare their bytes before reuse. An explicit fast mode accepts an existing object whose stored length matches; it cannot detect same-length corruption.
 - Bound concurrent downloads and open file descriptors.
-- Maintain a persistent cache of verified metadata only on clients. Content chunks belong in the publisher store and installed files, never in a redundant client cache. Cached metadata is rehashed on use.
+- Maintain a persistent cache of verified metadata only on clients. Content chunks belong in the publisher store and installed files, never in a redundant client cache. Client metadata and retained/pending roots reside in `.mersync/metadata.db` (SQLite), with no per-object cache files. Metadata is rehashed on use. Legacy client caches migrate transactionally before removal; published stores retain the layout above.
 - Implement mark-and-sweep GC only after reachability is defined. Protect all retained snapshot roots and active/in-progress client roots. Use locking or a generation-based protocol so GC cannot delete objects being published or downloaded.
 - Optional storage compression is deferred: avoid confusing compressed transport bytes with canonical chunk identity.
 
@@ -80,12 +93,22 @@ GET v1/refs/latest                              -> 64 lowercase hex characters +
 GET v1/objects/{first-two-hex}/{remaining-hex}    -> immutable object bytes (including Snapshot)
 ```
 
+Layout v2:
+```
+GET v2/refs/latest                              -> 64 lowercase hex characters + newline
+GET v2/refs/indexes                             -> index list (revalidate like latest)
+GET v2/packs/{index}.idx                        -> immutable index
+GET v2/packs/{pack}.pack  Range: bytes=a-b      -> 206 with exactly those bytes
+```
+
+- Clients detect the layout by requesting `v2/refs/indexes` (404 means v1). v2 hosts must support single byte-range requests; a 200 response to a range request is an error. Clients cache index entries as metadata, fetch only indexes they have not seen, and forget unlisted ones. If an index or pack returns 404 (merged or collected meanwhile), they reload the list and relocate the object, with a bounded number of reloads.
+- Clients may coalesce objects of one pack into a single range when the gaps between them are at most 16 KiB and the range is at most 16 MiB. Every object taken from a coalesced response is verified like an individual download before use.
 - Derive an object path by splitting its 64-character lowercase hex ID after the first two characters. Retrieve the target Snapshot through this same object path. Serve bytes exactly as stored, with no format conversion.
 - The source URL identifies the store root and may include a path prefix; normalize it as a directory URL before appending the relative paths above.
 - HTTPS in production; allow plain HTTP only in explicit test/local mode.
 - Validate ref syntax, content lengths when supplied, object size limits, and object digests. Apply request timeouts and retries with exponential backoff and jitter; treat 404 as an unavailable ref/object with a clear error.
 - Use HTTP/2 multiplexing when supported by the host; HTTP/1.1 must also work. Keep requests concurrent but bounded.
-- Configure immutable object responses with long-lived caching (e.g. `Cache-Control: public, max-age=31536000, immutable`). Configure refs for revalidation (e.g. `Cache-Control: no-cache`); ETags and conditional GET are optional host features. The client must not require custom response headers or dynamic endpoints.
+- Configure immutable object, pack and index responses with long-lived caching (e.g. `Cache-Control: public, max-age=31536000, immutable`). Configure refs, including `v2/refs/indexes`, for revalidation (e.g. `Cache-Control: no-cache`); ETags and conditional GET are optional host features. The client must not require custom response headers or dynamic endpoints.
 - Snapshot objects and chunks must remain accessible while their published snapshot is retained.
 - A `latest` ref may advance during sync; the client pins the resolved target hash and MUST NOT silently switch target mid-run.
 - Snapshot root hashes provide integrity against corruption, NOT authenticity. Provide a trust mechanism (e.g. Ed25519 signatures over snapshot root and metadata, pinned public key) before production deployment; HTTPS alone does not secure a compromised origin.
@@ -98,8 +121,8 @@ Inputs: source URL, target root hash or `latest`, local active root, local cache
 2. Validate snapshot object and schema. Reserve `.mersync` at the snapshot root. Verify the installed tree; if the root is identical, exit without content transfer (except when migrating a legacy layout).
 3. Traverse target Merkle tree lazily. Compare locally available old nodes where possible; skip matching hashes. Build a bounded work queue for changed files and missing chunks.
 4. Query the local metadata store first. Reuse content chunks by validated hash from a changed file's installed predecessor; fetch remaining chunks and stream them into the new file without persisting separate chunk objects.
-5. Materialize the target tree into a staging directory within `.mersync`, using temporary hardlinks for unchanged files without mutating their metadata. Changed files temporarily require old/new content space. Never alter installed files during preparation.
-6. Verify each reconstructed file against its declared file digest and length; verify required metadata and completeness.
+5. Materialize the target tree into a staging directory within `.mersync`, using temporary hardlinks for unchanged files without mutating their metadata. Materialize each declared source hardlink group once and link its members, including across directories. Split or join groups correctly when topology changes without content changes. Changed files temporarily require old/new content space. Never alter installed files during preparation.
+6. Verify each reconstructed file against its declared file digest and length; verify required metadata, completeness and declared hardlink relationships. Reject accidental sharing between independent files and copied members of a declared group.
 7. Persist a preparation journal before writing staging files. After verification, mark the journal as installing; move old root entries to backups within `.mersync` and rename staged entries directly into the output. Persist each move. Whole-tree installation is not atomic, and interrupted installation may expose a partial tree until recovery.
 8. Verify installed files, retain comparison metadata, and commit the installed hash in `.mersync/root`. Replay interrupted moves using staging/backup presence; replay interrupted cleanup using the committed root marker. `verify` refuses a pending journal.
 9. Remove all staging, backups and legacy payload generations after success. Retain metadata only; rollback reconstructs from the installed tree and source snapshot. Migrate old `active`/`generations` layouts and clear legacy content caches automatically, including unchanged-target syncs.
@@ -110,7 +133,7 @@ Support `sync --mode incremental --from HASH --target HASH_OR_LATEST --changes P
 
 - Resolve and pin the target once, then compare baseline and target through their directory Merkle nodes. Baseline metadata must be available locally or from the retained server snapshot; a root hash alone is insufficient. Fail clearly if required baseline metadata is unavailable. Old content chunks are not needed to calculate the changes.
 - Download only missing chunks required for ADD/UPDATE files and verify each reconstructed file against its target digest and size. Preserve relative paths in the package. Unchanged files are absent. Metadata-only file updates are reported explicitly; reuse verified local content where available, otherwise fetch the chunks needed to reconstruct the updated file.
-- Write a JSON change report with `version`, `from`, `to`, and `changes`, using the records defined in section 5. DELETE records list removed files and directories; they have no payload and do not delete anything from the consumer's filesystem or database. Directory records describe empty directories and metadata changes as well as additions/deletions. A directory hash changing solely because its descendants changed does not itself emit a directory UPDATE; emit that record only when the directory metadata changes.
+- Write a JSON change report with `version`, `from`, `to`, and `changes`, using the records defined in section 5. Use report v2 if either root advertises hardlinks; target file records optionally include the root-relative `hardlink` anchor, with absence meaning independent. Topology-only changes must emit UPDATE even when File IDs are unchanged. Hardlink related payloads inside the package; retain references to unchanged anchors in the report without adding their payloads. DELETE records list removed files and directories; they have no payload and do not delete anything from the consumer's filesystem or database. Directory records describe empty directories and metadata changes as well as additions/deletions. A directory hash changing solely because its descendants changed does not itself emit a directory UPDATE; emit that record only when the directory metadata changes.
 - Stage the payload directory and report together in one fresh package directory, and publish that directory only after all payloads and the report are complete and verified. The `--output` path names this new directory; `--changes` must name a report inside it, outside its reserved `files/` payload subtree. Do not merge with a previous package. Payload paths are relative to `files/`. Recovery must not expose an incomplete package as successful.
 - Downloading a package does not advance the confirmed application/import checkpoint. Retain the baseline/target comparison metadata independently of payloads so the consumer may delete imported files without losing the ability to calculate later diffs. Define importer metadata roots separately from content-cache roots for GC; incremental mode must permit payload/chunk eviction after successful consumption.
 
