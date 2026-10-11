@@ -19,7 +19,7 @@ class Static(http.server.SimpleHTTPRequestHandler):
     """Serve only the public store tree, with single byte ranges as nginx does."""
 
     def do_GET(self):
-        if not self.path.startswith(('/v1/', '/v2/')):
+        if not self.path.startswith('/v2/'):
             self.send_error(404)
             return
         spec = self.headers.get('Range')
@@ -49,7 +49,6 @@ def main():
     parser.add_argument('--binary', default='target/release/mersync')
     parser.add_argument('--full', action='store_true', help='1M files and 1 GiB insertion case')
     parser.add_argument('--clients', type=int, default=0, help='optional simultaneous static ref readers (1000 for full load)')
-    parser.add_argument('--format', choices=('v1', 'v2'), default='v2', help='published store layout')
     args = parser.parse_args()
     binary = str(pathlib.Path(args.binary).resolve())
 
@@ -69,7 +68,7 @@ def main():
             path = src / f'd{i // 1000:04}' / f'f{i:08}'
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(b'unchanged-small-file\n')
-        run('small-files-publish-A', 'publish', '--format', args.format, '--source', src, '--store', repo)
+        run('small-files-publish-A', 'publish', '--source', src, '--store', repo)
         handler = functools.partial(Static, directory=str(repo))
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -119,7 +118,7 @@ def main():
             if args.clients:
                 started = time.monotonic()
                 def request(_):
-                    with urllib.request.urlopen(f'{url}/{args.format}/refs/latest', timeout=60) as response:
+                    with urllib.request.urlopen(f'{url}/v2/refs/latest', timeout=60) as response:
                         return len(response.read())
                 with concurrent.futures.ThreadPoolExecutor(max_workers=args.clients) as pool:
                     total = sum(pool.map(request, range(args.clients)))

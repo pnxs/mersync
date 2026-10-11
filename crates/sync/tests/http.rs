@@ -2,7 +2,7 @@ use mersync_core::{Id, Object, Params};
 use mersync_publisher::publish;
 use mersync_store::Store;
 use mersync_sync::{active_root, export_incremental, sync_snapshot, tree};
-use mersync_transport::{HttpSource, Source};
+use mersync_transport::{Source, UrlSource};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -129,9 +129,10 @@ fn data(n: usize) -> Vec<u8> {
         })
         .collect()
 }
-fn object_path(id: Id) -> String {
-    let h = id.to_string();
-    format!("/feed/v1/objects/{}/{}", &h[..2], &h[2..])
+/// Request path of the pack holding `id`.
+fn pack_request(repo: &Store, id: Id) -> String {
+    let loc = repo.locate(id).unwrap().unwrap();
+    format!("/feed/{}", mersync_store::pack_url(loc.pack, "pack"))
 }
 
 #[test]
@@ -151,12 +152,14 @@ fn static_http_sync_incremental_reuse_ref_pinning_and_retry() {
     fs::write(src.join("big"), &edited).unwrap();
     fs::remove_file(src.join("removed")).unwrap();
     let b = publish(&src, &repo, Params::default(), false).unwrap();
-    fs::write(repo.root.join("v1/refs/latest"), format!("{a}\n")).unwrap();
-    let server = Server::new(repo.root.clone(), Some(b), Some(object_path(a)));
+    fs::write(repo.root.join("v2/refs/latest"), format!("{a}\n")).unwrap();
+    // The first range request to A's pack is cut short once.
+    let truncated = pack_request(&repo, a);
+    let server = Server::new(repo.root.clone(), Some(b), Some(truncated.clone()));
     let state = t.path().join("state");
     let cache = Store::metadata(&state).unwrap();
-    assert!(HttpSource::new(&server.url, cache.clone(), false).is_err());
-    let mut http = HttpSource::new(&server.url, cache, true).unwrap();
+    assert!(UrlSource::new(&server.url, cache.clone(), false).is_err());
+    let mut http = UrlSource::new(&server.url, cache, true).unwrap();
     let pinned = http.latest().unwrap();
     assert_eq!(pinned, a);
     let out = t.path().join("out");
@@ -196,7 +199,15 @@ fn static_http_sync_incremental_reuse_ref_pinning_and_retry() {
             .count(),
         1
     );
-    assert_eq!(requests.iter().filter(|p| **p == object_path(a)).count(), 2);
+    let first = requests
+        .iter()
+        .position(|p| p.starts_with(&truncated))
+        .unwrap();
+    assert_eq!(
+        requests[first],
+        requests[first + 1],
+        "truncated response retried"
+    );
 }
 #[test]
 fn missing_and_corrupt_objects_fail_without_activation() {
@@ -209,7 +220,7 @@ fn missing_and_corrupt_objects_fail_without_activation() {
     let server = Server::new(repo.root.clone(), None, None);
     let state = t.path().join("state");
     let cache = Store::metadata(&state).unwrap();
-    let mut http = HttpSource::new(&server.url, cache, true).unwrap();
+    let mut http = UrlSource::new(&server.url, cache, true).unwrap();
     let Object::Snapshot { root: dir, .. } = repo.object(root).unwrap() else {
         panic!()
     };
@@ -225,7 +236,7 @@ fn missing_and_corrupt_objects_fail_without_activation() {
     let Object::ChunkListNode { leaves, .. } = repo.object(chunks).unwrap() else {
         panic!()
     };
-    fs::write(repo.path(leaves[0].id), b"modified").unwrap();
+    let (path, offset, old) = corrupt_pack_byte(&repo, leaves[0].id);
     let out = t.path().join("out");
     assert!(sync_snapshot(&mut http, root, &state, &out).is_err());
     assert_eq!(active_root(&out).unwrap(), None);
@@ -233,12 +244,14 @@ fn missing_and_corrupt_objects_fail_without_activation() {
         http.object(Id([255; 32]))
             .unwrap_err()
             .to_string()
-            .contains("404")
+            .contains("not in any listed pack")
     );
     assert!(!http.cache.contains(leaves[0].id).unwrap());
     assert_eq!(http.cache.metadata_refs("pending").unwrap(), vec![root]);
     assert!(mersync_sync::gc::collect(&http.cache, false).is_err());
-    fs::write(repo.path(leaves[0].id), b"original").unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[offset as usize] = old;
+    fs::write(&path, bytes).unwrap();
     sync_snapshot(&mut http, root, &state, &out).unwrap();
     assert!(http.cache.metadata_refs("pending").unwrap().is_empty());
     assert_eq!(fs::read(out.join("file")).unwrap(), b"original");
@@ -266,8 +279,7 @@ fn corrupt_pack_byte(repo: &Store, id: Id) -> (std::path::PathBuf, u64, u8) {
     (path, loc.offset, old)
 }
 #[test]
-fn packed_store_syncs_with_coalesced_ranges_survives_gc_and_detects_corruption() {
-    use mersync_store::Format;
+fn coalesced_ranges_prefetch_and_relocation_after_server_gc() {
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("source");
     fs::create_dir_all(src.join("dir")).unwrap();
@@ -277,11 +289,11 @@ fn packed_store_syncs_with_coalesced_ranges_survives_gc_and_detects_corruption()
         fs::write(src.join(format!("dir/{i}")), format!("small {i}")).unwrap();
     }
     fs::hard_link(src.join("dir/0"), src.join("alias")).unwrap();
-    let repo = Store::create(t.path().join("repo"), Format::V2).unwrap();
+    let repo = Store::new(t.path().join("repo")).unwrap();
     let a = publish(&src, &repo, Params::default(), false).unwrap();
     let server = Server::new(repo.root.clone(), None, None);
     let state = t.path().join("state");
-    let mut http = HttpSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
+    let mut http = UrlSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
     assert_eq!(http.latest().unwrap(), a);
     let out = t.path().join("out");
     sync_snapshot(&mut http, a, &state, &out).unwrap();
@@ -304,7 +316,6 @@ fn packed_store_syncs_with_coalesced_ranges_survives_gc_and_detects_corruption()
     let chunks = chunk_leaves(&repo, big).len();
     {
         let requests = server.requests.lock().unwrap();
-        assert!(requests.iter().all(|p| !p.contains("/v1/")));
         assert_eq!(requests.iter().filter(|p| p.ends_with(".idx")).count(), 1);
         // The big file's chunks are contiguous in the pack: one range request.
         let ranges = requests.iter().filter(|p| p.contains(".pack#")).count();
@@ -350,7 +361,7 @@ fn packed_store_syncs_with_coalesced_ranges_survives_gc_and_detects_corruption()
     let removed = mersync_sync::gc::collect(&repo, false).unwrap();
     assert!(removed.objects > 0);
     assert!(repo.object(a).is_err());
-    let mut http = HttpSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
+    let mut http = UrlSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
     let stale = http.cache.known_indexes().unwrap();
     assert!(!stale.is_subset(&repo.index_list().unwrap()));
     sync_snapshot(&mut http, c, &state, &out).unwrap();
@@ -360,60 +371,4 @@ fn packed_store_syncs_with_coalesced_ranges_survives_gc_and_detects_corruption()
         http.cache.known_indexes().unwrap(),
         repo.index_list().unwrap()
     );
-
-    // A corrupted chunk inside a pack is detected and nothing is activated.
-    let leaf = chunk_leaves(&repo, {
-        let Object::Snapshot { root, .. } = repo.object(c).unwrap() else {
-            panic!()
-        };
-        let mut local = repo.clone();
-        let mut d = tree::Directory::new(&mut local, root).unwrap();
-        loop {
-            let e = d.next(&mut local).unwrap().unwrap();
-            if e.name == "big" {
-                break e.id;
-            }
-        }
-    })[0]
-        .clone();
-    let (path, offset, old) = corrupt_pack_byte(&repo, leaf.id);
-    let state2 = t.path().join("state2");
-    let out2 = t.path().join("out2");
-    let mut fresh = HttpSource::new(&server.url, Store::metadata(&state2).unwrap(), true).unwrap();
-    assert!(sync_snapshot(&mut fresh, c, &state2, &out2).is_err());
-    assert_eq!(active_root(&out2).unwrap(), None);
-    let mut bytes = fs::read(&path).unwrap();
-    bytes[offset as usize] = old;
-    fs::write(&path, bytes).unwrap();
-    sync_snapshot(&mut fresh, c, &state2, &out2).unwrap();
-    assert_eq!(fs::read(out2.join("big")).unwrap(), edited);
-    assert!(
-        fresh
-            .object(Id([255; 32]))
-            .unwrap_err()
-            .to_string()
-            .contains("not in any listed pack")
-    );
-}
-#[test]
-fn packed_latest_is_pinned_when_it_advances_mid_sync() {
-    use mersync_store::Format;
-    let t = tempfile::tempdir().unwrap();
-    let src = t.path().join("source");
-    fs::create_dir(&src).unwrap();
-    fs::write(src.join("f"), b"one").unwrap();
-    let repo = Store::create(t.path().join("repo"), Format::V2).unwrap();
-    let a = publish(&src, &repo, Params::default(), false).unwrap();
-    fs::write(src.join("f"), b"two").unwrap();
-    let b = publish(&src, &repo, Params::default(), false).unwrap();
-    fs::write(repo.root.join("v2/refs/latest"), format!("{a}\n")).unwrap();
-    let server = Server::new(repo.root.clone(), Some(b), None);
-    let state = t.path().join("state");
-    let mut http = HttpSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
-    let pinned = http.latest().unwrap();
-    assert_eq!(pinned, a);
-    let out = t.path().join("out");
-    sync_snapshot(&mut http, pinned, &state, &out).unwrap();
-    assert_eq!(fs::read(out.join("f")).unwrap(), b"one");
-    assert_eq!(repo.latest().unwrap(), b);
 }

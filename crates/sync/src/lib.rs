@@ -330,10 +330,10 @@ pub fn export_incremental(
     }
     tree::snapshot(source, from)?;
     tree::snapshot(source, to)?;
-    let version = tree::report_version(source, from, to)?;
+    let version = tree::REPORT_VERSION;
     tree::validate_hardlink_groups(source, to)?;
-    source.retain(from, false)?;
-    source.retain(to, false)?;
+    source.retain(from)?;
+    source.retain(to)?;
     if output.exists() {
         return verify_package(source, from, to, &output, rel);
     }
@@ -342,13 +342,8 @@ pub fn export_incremental(
             serde_json::from_slice(&bounded_read(&state.join("output.json"), 65536)?)
                 .map_err(json_error)?;
         if active_root(&installed)? == Some(from) && !state.join("journal.json").exists() {
-            let path = if installed.join(".mersync/root").exists() {
-                installed
-            } else {
-                installed.join("generations").join(from.to_string())
-            };
-            if verify_tree(source, from, &path).is_ok() {
-                Some(path)
+            if verify_tree(source, from, &installed).is_ok() {
+                Some(installed)
             } else {
                 None
             }
@@ -448,7 +443,7 @@ fn verify_package(
     path: &Path,
     report: &Path,
 ) -> Result<ExportResult> {
-    let version = tree::report_version(source, from, to)?;
+    let version = tree::REPORT_VERSION;
     if !fs::symlink_metadata(path)?.is_dir() || !fs::symlink_metadata(path.join("files"))?.is_dir()
     {
         return Err(invalid("package must contain real directories"));

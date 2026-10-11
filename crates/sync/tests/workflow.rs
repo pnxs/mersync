@@ -23,6 +23,17 @@ fn setup() -> (tempfile::TempDir, PathBuf, Store) {
     let store = Store::new(t.path().join("repo")).unwrap();
     (t, src, store)
 }
+/// Overwrite the start of a stored object in place, simulating store corruption.
+fn overwrite(s: &Store, id: Id, bytes: &[u8]) {
+    use std::os::unix::fs::FileExt;
+    let loc = s.locate(id).unwrap().unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(s.root.join(mersync_store::pack_url(loc.pack, "pack")))
+        .unwrap()
+        .write_all_at(bytes, loc.offset)
+        .unwrap();
+}
 fn publish_root(src: &Path, s: &Store) -> Id {
     publish(src, s, Params::default(), false).unwrap()
 }
@@ -64,7 +75,6 @@ fn a_b_c_direct_sync_rollback_and_verify() {
     assert_eq!(fs::read(output.join("changed")).unwrap(), b"new");
     assert!(!output.join("removed").exists());
     assert!(output.join("empty").is_dir());
-    assert!(!output.join("generations").exists());
     verify_tree(&mut s, c, &output.canonicalize().unwrap()).unwrap();
     sync_snapshot(&mut s, b, &state, &output).unwrap();
     assert!(!output.join("added").exists());
@@ -200,7 +210,7 @@ fn incremental_packages_record_topology_only_changes_and_link_payloads() {
         fs::metadata(package.join("files/c")).unwrap().ino()
     );
     let json: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
-    assert_eq!(json["version"], 2);
+    assert_eq!(json["version"], mersync_sync::tree::REPORT_VERSION);
     assert_eq!(json["changes"].as_array().unwrap().len(), 3);
     assert!(
         json["changes"]
@@ -401,7 +411,7 @@ fn corrupted_chunks_and_invalid_branch_totals_fail_before_activation() {
     let Object::ChunkListNode { leaves, .. } = s.object(root).unwrap() else {
         panic!()
     };
-    fs::write(s.path(leaves[0].id), b"bad").unwrap();
+    overwrite(&s, leaves[0].id, b"bad");
     assert!(sync_snapshot(&mut s, a, &t.path().join("state"), &t.path().join("output")).is_err());
     assert_eq!(active_root(&t.path().join("output")).unwrap(), None);
 }
@@ -427,28 +437,26 @@ fn timestamps_permissions_and_metadata_only_change() {
     );
 }
 #[test]
-fn gc_preserves_retained_roots_and_allows_import_payload_eviction() {
+fn gc_keeps_retained_roots_and_prunes_cached_metadata() {
     let (t, src, s) = setup();
     let root = publish_root(&src, &s);
     let orphan = s.put_data(b"orphan").unwrap();
     let dry = mersync_sync::gc::collect(&s, true).unwrap();
     assert!(dry.objects >= 1);
-    assert!(s.path(orphan).exists());
+    assert!(s.contains(orphan).unwrap());
     mersync_sync::gc::collect(&s, false).unwrap();
-    assert!(!s.path(orphan).exists());
+    assert!(!s.contains(orphan).unwrap());
     assert!(s.object(root).is_ok());
-    let mut metadata = Store::new(t.path().join("metadata")).unwrap();
+    // A client cache keeps only metadata reachable from its retained roots.
+    let mut cache = Store::metadata(t.path().join("cache")).unwrap();
     fn copy(s: &Store, m: &Store, id: Id) {
         let obj = s.object(id).unwrap();
         m.put_object(&obj).unwrap();
         match obj {
             Object::Snapshot { root, .. } => copy(s, m, root),
             Object::Directory { entries, pages, .. } => {
-                for e in entries {
-                    copy(s, m, e.id);
-                }
-                for p in pages {
-                    copy(s, m, p);
+                for id in entries.iter().map(|e| e.id).chain(pages) {
+                    copy(s, m, id);
                 }
             }
             Object::File { tree, .. } => {
@@ -456,20 +464,24 @@ fn gc_preserves_retained_roots_and_allows_import_payload_eviction() {
                     copy(s, m, t);
                 }
             }
-            Object::ChunkListNode { leaves, branches } => {
+            Object::ChunkListNode { branches, .. } => {
                 for b in branches {
                     copy(s, m, b.id);
-                }
-                for c in leaves {
-                    m.put_data(&s.data(c.id, c.length).unwrap()).unwrap();
                 }
             }
         }
     }
-    copy(&s, &metadata, root);
-    metadata.retain(root, false).unwrap();
-    assert!(mersync_sync::gc::collect(&metadata, false).unwrap().objects > 0);
-    tree::diff(&mut metadata, root, root, |_| panic!()).unwrap();
+    copy(&s, &cache, root);
+    cache
+        .put_object(&Object::Snapshot {
+            root: Id([9; 32]),
+            params: Params::default(),
+            hardlinks: false,
+        })
+        .unwrap();
+    cache.retain(root).unwrap();
+    assert_eq!(mersync_sync::gc::collect(&cache, false).unwrap().objects, 1);
+    tree::diff(&mut cache, root, root, |_| panic!()).unwrap();
 }
 
 #[test]
@@ -616,21 +628,9 @@ fn multilevel_chunk_tree_roundtrip_and_offsets() {
 }
 
 #[test]
-fn gc_handles_partial_import_metadata_and_refuses_pending_snapshots() {
-    let t = tempfile::tempdir().unwrap();
-    let s = Store::new(t.path()).unwrap();
-    let root = s
-        .put_object(&Object::Snapshot {
-            root: Id([3; 32]),
-            params: Params::default(),
-            hardlinks: false,
-        })
-        .unwrap();
-    s.retain(root, false).unwrap();
-    let orphan = s.put_data(b"unused").unwrap();
-    mersync_sync::gc::collect(&s, false).unwrap();
-    assert!(!s.path(orphan).exists());
-    assert!(s.path(root).exists());
+fn gc_refuses_to_run_during_pending_downloads() {
+    let (_t, src, s) = setup();
+    let root = publish_root(&src, &s);
     s.pending(root).unwrap();
     assert!(
         mersync_sync::gc::collect(&s, true)

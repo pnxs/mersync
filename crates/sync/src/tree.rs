@@ -289,19 +289,9 @@ pub fn diff(
     })
 }
 
-pub fn report_version(source: &mut dyn Source, from: Id, to: Id) -> Result<u64> {
-    let mut version = 1;
-    for id in [from, to] {
-        match source.object(id)? {
-            Object::Snapshot {
-                hardlinks: true, ..
-            } => version = 2,
-            Object::Snapshot { .. } => {}
-            _ => return Err(invalid("expected Snapshot")),
-        }
-    }
-    Ok(version)
-}
+/// Version of the JSON change report. File records carry an optional `hardlink`
+/// anchor; absence means the file is independent.
+pub const REPORT_VERSION: u64 = 1;
 
 pub fn validate_hardlink_groups(source: &mut dyn Source, target: Id) -> Result<()> {
     use std::collections::BTreeMap;

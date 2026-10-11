@@ -690,6 +690,9 @@ impl Store {
             let list = read_list(&self.root)?;
             // Locations change below; a crash before the new list forces a rebuild.
             index.invalidate()?;
+            // A rewritten pack can be byte-identical to an input (same content name);
+            // such packs must survive the removal of the inputs below.
+            let mut created = BTreeSet::new();
             let mut writer: Option<Writer> = None;
             for pack in &rewrite {
                 let file = OpenOptions::new()
@@ -705,6 +708,7 @@ impl Store {
                     if writer.as_ref().is_some_and(|w| w.full(b.len())) {
                         let installed = self.install_pack(writer.take().unwrap())?;
                         index.update(&installed.entries, &BTreeSet::new(), &[])?;
+                        created.extend(installed.packs.into_keys());
                     }
                     let w = match &mut writer {
                         Some(w) => w,
@@ -718,10 +722,11 @@ impl Store {
             if let Some(w) = writer.take().filter(|w| !w.entries.is_empty()) {
                 let installed = self.install_pack(w)?;
                 index.update(&installed.entries, &BTreeSet::new(), &[])?;
+                created.extend(installed.packs.into_keys());
             }
             sync_dir(&dir)?;
             // Live rows now point at new packs; what remains is dead.
-            for pack in &rewrite {
+            for pack in rewrite.difference(&created) {
                 index.remove_pack(*pack)?;
             }
             // Publish a fresh index set covering every remaining location.
@@ -803,9 +808,7 @@ mod tests {
     #[test]
     fn batches_publish_one_durable_pack_and_reads_survive_index_rebuild() {
         let t = tempfile::tempdir().unwrap();
-        let store = Store::create(t.path(), Format::V2).unwrap();
-        assert_eq!(Store::new(t.path()).unwrap().format(), Format::V2);
-        assert!(Store::create(t.path(), Format::V1).is_err());
+        let store = Store::new(t.path()).unwrap();
         let _lock = store.writer_lock().unwrap();
         let batch = store.publication_batch().unwrap();
         let a = batch.put_data(b"alpha").unwrap();
@@ -857,7 +860,7 @@ mod tests {
     #[test]
     fn small_indexes_merge_without_copying_packs() {
         let t = tempfile::tempdir().unwrap();
-        let store = Store::create(t.path(), Format::V2).unwrap();
+        let store = Store::new(t.path()).unwrap();
         let mut ids = vec![];
         for i in 0..(MERGE_INDEXES * MERGE_INDEXES + 3) as u32 {
             ids.push(store.put_data(&i.to_le_bytes()).unwrap());
@@ -934,7 +937,7 @@ mod tests {
     #[test]
     fn opening_never_rebuilds_the_index_while_a_writer_holds_the_lock() {
         let t = tempfile::tempdir().unwrap();
-        let store = Store::create(t.path(), Format::V2).unwrap();
+        let store = Store::new(t.path()).unwrap();
         let id = store.put_data(b"kept").unwrap();
         let guard = store.writer_lock().unwrap();
         // Simulate GC mid-rewrite: the table no longer matches the published list.
@@ -959,41 +962,27 @@ mod tests {
     #[test]
     fn verify_modes_check_existing_objects() {
         let t = tempfile::tempdir().unwrap();
-        for format in [Format::V1, Format::V2] {
-            let root = t.path().join(format!("{format:?}"));
-            let store = Store::create(&root, format).unwrap();
-            let id = store.put_data(b"payload").unwrap();
-            // Same length, different bytes: only a full check notices.
-            match format {
-                Format::V1 => fs::write(store.path(id), b"PAYLOAD").unwrap(),
-                Format::V2 => {
-                    let loc = store.locate(id).unwrap().unwrap();
-                    let pack = OpenOptions::new()
-                        .write(true)
-                        .open(pack_path(&root, loc.pack, "pack"))
-                        .unwrap();
-                    pack.write_all_at(b"PAYLOAD", loc.offset).unwrap();
-                }
-            }
-            for batched in [false, true] {
-                let full = if batched {
-                    store.publication_batch().unwrap()
-                } else {
-                    store.clone()
-                };
-                assert!(full.put_data(b"payload").is_err(), "{format:?}");
-                let fast = full.clone().with_verify(Verify::Fast);
-                assert_eq!(fast.put_data(b"payload").unwrap(), id);
-            }
-            // A length mismatch is corruption in both modes.
-            if format == Format::V1 {
-                let other = store.put_data(b"other").unwrap();
-                fs::write(store.path(other), b"longer").unwrap();
-                let fast = store.clone().with_verify(Verify::Fast);
-                assert!(fast.put_data(b"other").is_err());
-            }
-            assert!(store.data(id, 7).is_err());
+        let store = Store::new(t.path()).unwrap();
+        let id = store.put_data(b"payload").unwrap();
+        // Same length, different bytes: only a full check notices.
+        let loc = store.locate(id).unwrap().unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(pack_path(t.path(), loc.pack, "pack"))
+            .unwrap()
+            .write_all_at(b"PAYLOAD", loc.offset)
+            .unwrap();
+        for batched in [false, true] {
+            let full = if batched {
+                store.publication_batch().unwrap()
+            } else {
+                store.clone()
+            };
+            assert!(full.put_data(b"payload").is_err());
+            let fast = full.clone().with_verify(Verify::Fast);
+            assert_eq!(fast.put_data(b"payload").unwrap(), id);
         }
+        assert!(store.data(id, 7).is_err());
     }
     #[test]
     fn index_and_list_parsers_reject_malformed_input() {
@@ -1046,9 +1035,28 @@ mod tests {
         assert!(parse_list(b"not an index list").is_err());
     }
     #[test]
+    fn sweep_keeps_a_consolidated_pack_identical_to_its_input() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::new(t.path()).unwrap();
+        let _lock = store.writer_lock().unwrap();
+        let batch = store.publication_batch().unwrap();
+        let live = batch.put_data(b"live").unwrap();
+        let root = batch.put_object(&snapshot(live)).unwrap();
+        batch.publish_ref(root).unwrap();
+        drop(batch);
+        let packs = store.pack_list().unwrap();
+        store.put_data(b"dead").unwrap();
+        // The fully live small pack is consolidated alone, reproducing the same name.
+        let alive = |id: Id| Ok(id == live || id == root);
+        assert_eq!(store.sweep_packs(alive, false).unwrap(), (1, 4));
+        assert_eq!(store.pack_list().unwrap(), packs);
+        assert_eq!(store.data(live, 4).unwrap(), b"live");
+        assert_eq!(store.object(root).unwrap(), snapshot(live));
+    }
+    #[test]
     fn sweep_rewrites_partially_dead_packs_and_removes_orphans() {
         let t = tempfile::tempdir().unwrap();
-        let store = Store::create(t.path(), Format::V2).unwrap();
+        let store = Store::new(t.path()).unwrap();
         let _lock = store.writer_lock().unwrap();
         let batch = store.publication_batch().unwrap();
         let live = batch.put_data(b"live").unwrap();

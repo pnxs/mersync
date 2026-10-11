@@ -10,14 +10,13 @@ fn sql(e: rusqlite::Error) -> mersync_core::Error {
 }
 
 impl Store {
-    /// Open the client's metadata-only database and migrate a legacy cache.
+    /// Open the client's metadata-only database.
     pub fn metadata(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         ensure_dir(&root)?;
         let s = Self {
             root,
             db: None,
-            batch: None,
             packs: None,
             writer: None,
             verify: Verify::Full,
@@ -35,7 +34,7 @@ impl Store {
         let version: u32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(sql)?;
-        if version > 2 {
+        if version > 1 {
             return Err(invalid("unsupported metadata database version"));
         }
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
@@ -45,31 +44,26 @@ impl Store {
             CREATE TABLE IF NOT EXISTS pack_objects (id BLOB NOT NULL CHECK(length(id)=32), idx BLOB NOT NULL, pack BLOB NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, PRIMARY KEY(id,idx)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS pack_objects_idx ON pack_objects(idx);
             CREATE INDEX IF NOT EXISTS pack_objects_range ON pack_objects(pack, offset);
-            PRAGMA user_version=2;") .map_err(sql)?;
+            PRAGMA user_version=1;") .map_err(sql)?;
         let s = Self {
             root: s.root,
             db: Some(Arc::new(Mutex::new(conn))),
-            batch: None,
             packs: None,
             writer: None,
             verify: Verify::Full,
         };
-        s.migrate_cache()?;
         sync_dir(&s.root)?;
         Ok(s)
     }
     pub fn is_metadata(&self) -> bool {
         self.db.is_some()
     }
+    /// Serialize writers and GC. On a store this also brings the derived pack lookup
+    /// table up to date, which is only safe while no other writer runs.
     pub fn writer_lock(&self) -> Result<File> {
-        if self.db.is_none()
-            && !self.root.join("metadata.db").exists()
-            && (self.root.join("v1").exists() || self.root.join("v2").exists())
-        {
+        if let Some(index) = &self.packs {
             let guard = lock(&self.root.join("private"))?;
-            if let Some(index) = &self.packs {
-                index.refresh(&self.root)?;
-            }
+            index.refresh(&self.root)?;
             return Ok(guard);
         }
         ensure_dir(&self.root)?;
@@ -136,9 +130,6 @@ impl Store {
     pub fn contains(&self, id: Id) -> Result<bool> {
         if self.packs.is_some() {
             return self.pack_contains(id);
-        }
-        if self.db.is_none() {
-            return Ok(self.pending_contains(id)? || self.path(id).exists());
         }
         self.connection()?
             .query_row(
@@ -319,86 +310,6 @@ impl Store {
         c.execute_batch("VACUUM;").map_err(sql)?;
         Ok(())
     }
-    fn migrate_cache(&self) -> Result<()> {
-        let legacy = self.root.join("cache");
-        if !legacy.exists() {
-            return Ok(());
-        }
-        if !fs::symlink_metadata(&legacy)?.is_dir() {
-            return Err(invalid("unsafe legacy cache"));
-        }
-        let _guard = lock(&legacy.join("private"))?;
-        let mut c = self.connection()?;
-        let tx = c.transaction().map_err(sql)?;
-        let objects = legacy.join("v1/objects");
-        if objects.exists() {
-            if !fs::symlink_metadata(&objects)?.is_dir() {
-                return Err(invalid("unsafe legacy objects"));
-            }
-            for prefix in fs::read_dir(&objects)? {
-                let prefix = prefix?;
-                if !prefix.file_type()?.is_dir() {
-                    return Err(invalid("unsafe legacy object prefix"));
-                }
-                for entry in fs::read_dir(prefix.path())? {
-                    let entry = entry?;
-                    let id: Id = format!(
-                        "{}{}",
-                        prefix.file_name().to_string_lossy(),
-                        entry.file_name().to_string_lossy()
-                    )
-                    .parse()?;
-                    let bytes = bounded_read(&entry.path(), MAX_CHUNK.max(MAX_METADATA))?;
-                    if Object::decode(&bytes, id).is_err() {
-                        if data_id(&bytes) == id {
-                            continue;
-                        }
-                        return Err(invalid("corrupt legacy cache object"));
-                    }
-                    let old: Option<Vec<u8>> = tx
-                        .query_row(
-                            "SELECT bytes FROM objects WHERE id=?1",
-                            params![&id.0[..]],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(sql)?;
-                    if old.as_ref().is_some_and(|old| old != &bytes) {
-                        return Err(invalid("existing database object corruption"));
-                    }
-                    tx.execute(
-                        "INSERT OR IGNORE INTO objects VALUES (?1,?2)",
-                        params![&id.0[..], bytes],
-                    )
-                    .map_err(sql)?;
-                }
-            }
-        }
-        for (dir, kind) in [
-            ("retained", "retained"),
-            ("import-roots", "retained"),
-            ("pending", "pending"),
-        ] {
-            let path = legacy.join("private").join(dir);
-            if path.exists() {
-                if !fs::symlink_metadata(&path)?.is_dir() {
-                    return Err(invalid("unsafe legacy references"));
-                }
-                for entry in fs::read_dir(path)? {
-                    let id = parse_ref(&bounded_read(&entry?.path(), 65)?)?;
-                    tx.execute(
-                        "INSERT OR IGNORE INTO refs VALUES (?1,?2)",
-                        params![kind, &id.0[..]],
-                    )
-                    .map_err(sql)?;
-                }
-            }
-        }
-        tx.commit().map_err(sql)?;
-        // The durable transaction precedes removal; interrupted migrations can safely repeat.
-        fs::remove_dir_all(&legacy)?;
-        sync_dir(&self.root)
-    }
 }
 
 #[cfg(test)]
@@ -417,19 +328,20 @@ mod tests {
         let s = Store::metadata(t.path()).unwrap();
         let id = s.put_object(&snapshot()).unwrap();
         s.pending(id).unwrap();
-        s.retain(id, false).unwrap();
+        s.retain(id).unwrap();
         assert!(s.put_data(b"payload").is_err());
         assert!(
             s.import_object(Id([2; 32]), &snapshot().encode().unwrap())
                 .is_err()
         );
         assert_eq!(s.metadata_objects().unwrap().len(), 1);
-        assert!(!s.root.join("v1").exists());
+        assert!(!s.root.join("v2").exists());
         let guard = s.writer_lock().unwrap();
         assert!(s.writer_lock().is_err());
         drop(guard);
         drop(s);
-        let s = Store::new(t.path()).unwrap();
+        assert!(Store::new(t.path()).is_err(), "a cache is not a store");
+        let s = Store::metadata(t.path()).unwrap();
         assert_eq!(s.object(id).unwrap(), snapshot());
         assert_eq!(s.metadata_refs("pending").unwrap(), vec![id]);
         assert_eq!(s.metadata_refs("retained").unwrap(), vec![id]);
@@ -444,46 +356,5 @@ mod tests {
             .unwrap();
         assert!(s.object(id).is_err());
         assert!(s.put_object(&snapshot()).is_err());
-    }
-    #[test]
-    fn migration_preserves_references_and_is_restartable() {
-        let t = tempfile::tempdir().unwrap();
-        let old = Store::new(t.path().join("cache")).unwrap();
-        let id = old.put_object(&snapshot()).unwrap();
-        old.pending(id).unwrap();
-        old.retain(id, true).unwrap();
-        let chunk = old.put_data(b"payload").unwrap();
-        // A failed migration must leave both the old cache and an empty transaction.
-        let original = fs::read(old.path(id)).unwrap();
-        fs::write(old.path(id), b"broken").unwrap();
-        assert!(Store::metadata(t.path()).is_err());
-        assert!(old.path(id).is_file());
-        fs::write(old.path(id), original).unwrap();
-        let s = Store::metadata(t.path()).unwrap();
-        assert!(!old.root.exists());
-        assert_eq!(s.object(id).unwrap(), snapshot());
-        assert!(!s.contains(chunk).unwrap());
-        assert_eq!(s.metadata_refs("pending").unwrap(), vec![id]);
-        assert_eq!(s.metadata_refs("retained").unwrap(), vec![id]);
-        s.clear_pending(id).unwrap();
-        let orphan = s
-            .put_object(&Object::Snapshot {
-                root: Id([3; 32]),
-                params: Default::default(),
-                hardlinks: false,
-            })
-            .unwrap();
-        s.prune_metadata(&[id].into_iter().collect()).unwrap();
-        assert!(!s.contains(orphan).unwrap());
-        assert_eq!(s.object(id).unwrap(), snapshot());
-        drop(s);
-        assert_eq!(
-            Store::metadata(t.path())
-                .unwrap()
-                .metadata_objects()
-                .unwrap()
-                .len(),
-            1
-        );
     }
 }

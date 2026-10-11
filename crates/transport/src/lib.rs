@@ -26,7 +26,7 @@ pub trait Source {
     fn clear_pending(&mut self, _id: Id) -> Result<()> {
         Ok(())
     }
-    fn retain(&mut self, _id: Id, _content: bool) -> Result<()> {
+    fn retain(&mut self, _id: Id) -> Result<()> {
         Ok(())
     }
     fn reused_data(&mut self) {}
@@ -38,8 +38,8 @@ impl Source for Store {
     fn clear_pending(&mut self, id: Id) -> Result<()> {
         Store::clear_pending(self, id)
     }
-    fn retain(&mut self, id: Id, content: bool) -> Result<()> {
-        Store::retain(self, id, content)
+    fn retain(&mut self, id: Id) -> Result<()> {
+        Store::retain(self, id)
     }
     fn object(&mut self, id: Id) -> Result<Object> {
         Store::object(self, id)
@@ -85,11 +85,6 @@ enum Backend {
         root: std::path::PathBuf,
     },
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Layout {
-    V1,
-    V2,
-}
 /// Chunks this close together in one pack are fetched with a single range request.
 const RANGE_GAP: u64 = 16 * 1024;
 /// Upper bound on the bytes of one coalesced range request.
@@ -131,14 +126,11 @@ impl Stash {
 type Run = (Id, u64, u64, Vec<(Location, usize)>);
 pub struct UrlSource {
     backend: Backend,
-    layout: Option<Layout>,
     refreshes: u32,
     stash: Stash,
     pub cache: Store,
     pub metrics: Metrics,
 }
-/// Backwards-compatible name for the URL source.
-pub type HttpSource = UrlSource;
 impl UrlSource {
     pub fn new(url: &str, cache: Store, allow_http: bool) -> Result<Self> {
         let mut base = reqwest::Url::parse(url).map_err(|e| invalid(e.to_string()))?;
@@ -159,16 +151,11 @@ impl UrlSource {
             let is_dir = |p: &str| {
                 std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.file_type().is_dir())
             };
-            let layout = if is_dir("v2/refs") && is_dir("v2/packs") {
-                Layout::V2
-            } else if is_dir("v1/objects") {
-                Layout::V1
-            } else {
+            if !is_dir("v2/refs") || !is_dir("v2/packs") {
                 return Err(invalid("file URL must point to a mersync store directory"));
-            };
+            }
             return Ok(Self {
                 backend: Backend::File { root },
-                layout: Some(layout),
                 refreshes: 0,
                 stash: Stash::default(),
                 cache,
@@ -198,7 +185,6 @@ impl UrlSource {
             .map_err(|e| invalid(e.to_string()))?;
         Ok(Self {
             backend: Backend::Http { base, client },
-            layout: None,
             refreshes: 0,
             stash: Stash::default(),
             cache,
@@ -325,25 +311,6 @@ impl UrlSource {
             }
         }
         Err(invalid(format!("HTTP retrieval failed: {path}: {last}")))
-    }
-    fn object_path(id: Id) -> String {
-        let h = id.to_string();
-        format!("v1/objects/{}/{}", &h[..2], &h[2..])
-    }
-    /// Detect the published layout; a v2 probe also loads its index list.
-    fn layout(&mut self) -> Result<Layout> {
-        if let Some(layout) = self.layout {
-            return Ok(layout);
-        }
-        let layout = match self.fetch(INDEX_LIST, MAX_INDEX_LIST_BYTES, None, Class::Metadata)? {
-            Some(list) => {
-                self.load_indexes(&list)?;
-                Layout::V2
-            }
-            None => Layout::V1,
-        };
-        self.layout = Some(layout);
-        Ok(layout)
     }
     /// Cache newly listed indexes and forget removed ones. Returns false if a listed
     /// index disappeared meanwhile (the publisher merged it), so the list is stale.
@@ -533,8 +500,8 @@ impl Source for UrlSource {
     fn clear_pending(&mut self, id: Id) -> Result<()> {
         self.cache.clear_pending(id)
     }
-    fn retain(&mut self, id: Id, _content: bool) -> Result<()> {
-        self.cache.retain(id, false)
+    fn retain(&mut self, id: Id) -> Result<()> {
+        self.cache.retain(id)
     }
     fn reused_data(&mut self) {
         self.metrics.objects_reused += 1;
@@ -556,10 +523,7 @@ impl Source for UrlSource {
         if let Some(b) = self.stash.take(id) {
             return self.cache.import_object(id, &b);
         }
-        let b = match self.layout()? {
-            Layout::V1 => self.get(&Self::object_path(id), MAX_METADATA, Class::Metadata)?,
-            Layout::V2 => self.pack_object(id, MAX_METADATA, Class::Metadata)?,
-        };
+        let b = self.pack_object(id, MAX_METADATA, Class::Metadata)?;
         self.cache.import_object(id, &b)
     }
     fn data(&mut self, id: Id, length: u64) -> Result<Vec<u8>> {
@@ -568,10 +532,7 @@ impl Source for UrlSource {
         }
         let b = match self.stash.take(id) {
             Some(b) => b,
-            None => match self.layout()? {
-                Layout::V1 => self.get(&Self::object_path(id), length as usize, Class::Chunk)?,
-                Layout::V2 => self.pack_object(id, length as usize, Class::Chunk)?,
-            },
+            None => self.pack_object(id, length as usize, Class::Chunk)?,
         };
         if b.len() as u64 != length || data_id(&b) != id {
             return Err(invalid("downloaded chunk digest/length mismatch"));
@@ -579,31 +540,32 @@ impl Source for UrlSource {
         Ok(b)
     }
     fn data_many(&mut self, wanted: &[(Id, u64)]) -> Result<Vec<Vec<u8>>> {
-        match self.layout()? {
-            Layout::V1 => wanted.iter().map(|&(id, n)| self.data(id, n)).collect(),
-            Layout::V2 => self.pack_data_many(wanted),
-        }
+        self.pack_data_many(wanted)
     }
     fn prefetch(&mut self, ids: &[Id]) {
-        if self.layout.is_some_and(|l| l == Layout::V2)
-            && let Err(e) = self.pack_prefetch(ids)
-        {
+        if let Err(e) = self.pack_prefetch(ids) {
             // Best effort: the objects are fetched individually when requested.
             tracing::debug!(%e, "prefetch failed");
         }
     }
     fn latest(&mut self) -> Result<Id> {
-        let path = match self.layout()? {
-            Layout::V1 => "v1/refs/latest",
-            Layout::V2 => "v2/refs/latest",
-        };
-        parse_ref(&self.get(path, 65, Class::Metadata)?)
+        parse_ref(&self.get("v2/refs/latest", 65, Class::Metadata)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Overwrite the start of a stored object in place, simulating store corruption.
+    fn overwrite(store: &Store, id: Id, bytes: &[u8]) {
+        let loc = store.locate(id).unwrap().unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(store.root.join(pack_url(loc.pack, "pack")))
+            .unwrap()
+            .write_all_at(bytes, loc.offset)
+            .unwrap();
+    }
 
     #[test]
     fn file_source_caches_and_verifies_objects_without_modifying_source() {
@@ -623,7 +585,7 @@ mod tests {
         assert_eq!(source.latest().unwrap(), snapshot);
         assert_eq!(source.object(snapshot).unwrap(), object);
         assert_eq!(source.data(data, 5).unwrap(), b"hello");
-        std::fs::remove_file(store.path(data)).unwrap();
+        overwrite(&store, data, b"HELLO");
         assert!(source.data(data, 5).is_err());
         assert!(!source.cache.contains(data).unwrap());
         assert_eq!(source.object(snapshot).unwrap(), object);
@@ -637,7 +599,7 @@ mod tests {
         assert!(!store.root.join("private/pending").exists());
 
         let bad = store.put_data(b"wrong").unwrap();
-        std::fs::write(store.path(bad), b"other").unwrap();
+        overwrite(&store, bad, b"other");
         assert!(source.data(bad, 5).is_err());
         assert!(!source.cache.contains(bad).unwrap());
         let metadata = store
@@ -647,7 +609,7 @@ mod tests {
                 hardlinks: false,
             })
             .unwrap();
-        std::fs::write(store.path(metadata), b"invalid").unwrap();
+        overwrite(&store, metadata, b"invalid");
         assert!(source.object(metadata).is_err());
         assert!(!source.cache.contains(metadata).unwrap());
     }
@@ -655,7 +617,7 @@ mod tests {
     #[test]
     fn file_source_reads_packed_stores_and_coalesces_chunks() {
         let t = tempfile::tempdir().unwrap();
-        let store = Store::create(t.path().join("store"), mersync_store::Format::V2).unwrap();
+        let store = Store::new(t.path().join("store")).unwrap();
         let batch = store.publication_batch().unwrap();
         let chunks: Vec<_> = (0..5u8)
             .map(|i| {

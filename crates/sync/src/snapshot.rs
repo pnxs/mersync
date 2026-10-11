@@ -33,37 +33,13 @@ impl MaterializedLinks {
     }
 }
 
+/// The installed snapshot recorded in `.mersync/root`, if any.
 pub fn active_root(output: &Path) -> Result<Option<Id>> {
     let pointer = output.join(".mersync/root");
-    if pointer.exists() {
-        return Ok(Some(parse_ref(&bounded_read(&pointer, 65)?)?));
+    if !pointer.exists() {
+        return Ok(None);
     }
-    legacy_root(output)
-}
-
-fn legacy_root(output: &Path) -> Result<Option<Id>> {
-    let target = match fs::read_link(output.join("active")) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        // An ordinary user file named active is not a snapshot pointer.
-        Err(e) if e.raw_os_error() == Some(22) => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let mut c = target.components();
-    if c.next() != Some(Component::Normal(std::ffi::OsStr::new("generations"))) {
-        return Err(invalid("invalid legacy active pointer"));
-    }
-    let Some(Component::Normal(hash)) = c.next() else {
-        return Err(invalid("invalid legacy active pointer"));
-    };
-    if c.next().is_some() {
-        return Err(invalid("invalid legacy active pointer"));
-    }
-    Ok(Some(
-        hash.to_str()
-            .ok_or_else(|| invalid("invalid active hash"))?
-            .parse()?,
-    ))
+    Ok(Some(parse_ref(&bounded_read(&pointer, 65)?)?))
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -79,8 +55,6 @@ struct Journal {
     staging: String,
     #[serde(default)]
     previous: Option<Id>,
-    #[serde(default)]
-    legacy: bool,
     #[serde(default)]
     phase: Phase,
 }
@@ -293,11 +267,7 @@ fn finish_install(
     let committed = pointer.exists() && parse_ref(&bounded_read(&pointer, 65)?)? == journal.target;
     if !committed {
         ensure_dir(&backup)?;
-        if journal.legacy {
-            for name in ["active", "generations", "lock"] {
-                move_old(output, &backup, name)?;
-            }
-        } else if let Some(previous) = journal.previous {
+        if let Some(previous) = journal.previous {
             let (root, _) = tree::snapshot(source, previous)?;
             let mut d = Directory::new(source, root)?;
             while let Some(e) = d.next(source)? {
@@ -320,7 +290,7 @@ fn finish_install(
         verify_tree_shallow(source, journal.target, output)?;
         // One flush makes the installed tree durable before the root marker names it.
         sync_filesystem(output)?;
-        source.retain(journal.target, false)?;
+        source.retain(journal.target)?;
         atomic_write(&pointer, format!("{}\n", journal.target).as_bytes())?;
     }
     // After the root marker is durable, interrupted cleanup may safely be repeated.
@@ -397,34 +367,15 @@ pub fn sync_snapshot(
         sync_dir(&state)?;
     }
     let previous = active_root(&output)?;
-    let legacy = !meta.join("root").exists() && previous.is_some();
-    let original = if legacy {
-        let generations = output.join("generations");
-        if !fs::symlink_metadata(&generations)?.is_dir() {
-            return Err(invalid("unsafe legacy generations"));
-        }
-        for e in fs::read_dir(&output)? {
-            let name = e?.file_name();
-            if ![".mersync", "active", "generations", "lock"]
-                .iter()
-                .any(|n| name == *n)
-            {
-                return Err(invalid("unexpected files in legacy output"));
-            }
-        }
-        generations.join(previous.unwrap().to_string())
-    } else {
-        output.clone()
-    };
     // A completed previous sync is trusted after a cheap layout/metadata check. If that
     // fails, or the last sync was interrupted and its content check fails, the tree is
     // healed: every file is rebuilt from verified local chunks plus downloads.
     let trusted = match previous {
         Some(previous) => {
             let check = if recovered {
-                verify_tree(source, previous, &original)
+                verify_tree(source, previous, &output)
             } else {
-                verify_tree_shallow(source, previous, &original)
+                verify_tree_shallow(source, previous, &output)
             };
             check
                 .inspect_err(|e| tracing::warn!(%e, "installed tree does not verify; healing"))
@@ -439,8 +390,8 @@ pub fn sync_snapshot(
             true
         }
     };
-    if previous == Some(target) && !legacy && trusted {
-        source.retain(target, false)?;
+    if previous == Some(target) && trusted {
+        source.retain(target)?;
         source.clear_pending(target)?;
         return Ok(SyncResult {
             target,
@@ -467,7 +418,6 @@ pub fn sync_snapshot(
     let mut journal = Journal {
         target,
         previous,
-        legacy,
         phase: Phase::Preparing,
         staging: format!(".staging-{}", unique()),
     };
@@ -481,7 +431,7 @@ pub fn sync_snapshot(
         source,
         root,
         old_root,
-        &original,
+        &output,
         &stage,
         0,
         &mut MaterializedLinks {
@@ -554,7 +504,6 @@ mod tests {
             let journal = Journal {
                 target: b,
                 previous: Some(a),
-                legacy: false,
                 phase: Phase::Installing,
                 staging: ".staging-interrupted".into(),
             };

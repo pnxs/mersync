@@ -580,7 +580,7 @@ pub fn publish(source: &Path, store: &Store, params: Params, timestamps: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mersync_store::{Format, Verify};
+    use mersync_store::Verify;
     #[test]
     fn deterministic_pages_and_empty_files() {
         let t = tempfile::tempdir().unwrap();
@@ -605,52 +605,47 @@ mod tests {
         assert_eq!(s.latest().unwrap(), a);
     }
     #[test]
-    fn batched_publication_preserves_immediate_store_snapshot_identity() {
+    fn standalone_and_batched_publication_agree_in_both_verify_modes() {
         let t = tempfile::tempdir().unwrap();
         let src = t.path().join("source");
         fs::create_dir_all(src.join("dir")).unwrap();
         fs::write(src.join("dir/file"), vec![42; 1024 * 1024]).unwrap();
         fs::hard_link(src.join("dir/file"), src.join("alias")).unwrap();
-        for i in 0..300 {
+        // More entries than one directory page holds.
+        for i in 0..150 {
             fs::write(src.join(format!("small-{i}")), format!("unique {i}")).unwrap();
         }
         for timestamps in [false, true] {
-            let immediate = Store::new(t.path().join(format!("immediate-{timestamps}"))).unwrap();
+            // Standalone writes make every object durable on its own.
+            let standalone = Store::new(t.path().join(format!("standalone-{timestamps}"))).unwrap();
             let (dir, hardlinks) =
-                publish_root(&src, &immediate, Params::default(), timestamps).unwrap();
+                publish_root(&src, &standalone, Params::default(), timestamps).unwrap();
             assert!(hardlinks);
-            let expected = immediate
+            let expected = standalone
                 .put_object(&Object::Snapshot {
                     root: dir,
                     params: Params::default(),
                     hardlinks,
                 })
                 .unwrap();
-            immediate.publish_ref(expected).unwrap();
-            let batched = Store::new(t.path().join(format!("batched-{timestamps}"))).unwrap();
-            assert_eq!(
-                publish(&src, &batched, Params::default(), timestamps).unwrap(),
-                expected
-            );
-            assert_eq!(batched.latest().unwrap(), expected);
             for verify in [Verify::Full, Verify::Fast] {
-                let packed = Store::create(
-                    t.path().join(format!("packed-{timestamps}-{verify:?}")),
-                    Format::V2,
-                )
-                .unwrap()
-                .with_verify(verify);
+                let batched = Store::new(t.path().join(format!("batched-{timestamps}-{verify:?}")))
+                    .unwrap()
+                    .with_verify(verify);
                 for _ in 0..2 {
                     assert_eq!(
-                        publish(&src, &packed, Params::default(), timestamps).unwrap(),
+                        publish(&src, &batched, Params::default(), timestamps).unwrap(),
                         expected
                     );
                 }
-                assert_eq!(packed.latest().unwrap(), expected);
+                assert_eq!(batched.latest().unwrap(), expected);
                 // One pack per publication with new objects; the repeat adds none.
-                assert_eq!(packed.pack_list().unwrap().len(), 1);
-                assert_eq!(packed.index_list().unwrap().len(), 1);
-                assert_eq!(packed.object(dir).unwrap(), immediate.object(dir).unwrap());
+                assert_eq!(batched.pack_list().unwrap().len(), 1);
+                assert_eq!(batched.index_list().unwrap().len(), 1);
+                assert_eq!(
+                    batched.object(dir).unwrap(),
+                    standalone.object(dir).unwrap()
+                );
             }
         }
     }

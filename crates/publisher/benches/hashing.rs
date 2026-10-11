@@ -1,7 +1,7 @@
 //! Release-only JSONL benchmarks. Fixture generation is outside measured regions.
 use mersync_core::{Id, Params, Result, data_id, file_hasher, invalid};
 use mersync_publisher::publish;
-use mersync_store::{Format, Store, Verify};
+use mersync_store::{Store, Verify};
 use serde_json::json;
 use std::{env, fs, hint::black_box, io::Read, path::Path, time::Instant};
 
@@ -76,47 +76,48 @@ fn workload(
     workspace: &Path,
 ) -> Result<()> {
     let mut expected: Option<Id> = None;
-    // v1 keeps the historical case names; v2 cases are prefixed `publish-v2`.
-    for (format, prefix) in [(Format::V1, "publish"), (Format::V2, "publish-v2")] {
-        for iteration in 0..iterations {
-            // A fresh store means missing objects, not a cold operating-system page cache.
-            let repo = workspace.join(format!("{name}-{prefix}-{iteration}"));
-            let store = Store::create(&repo, format)?;
-            let root = timed(
-                &format!("{prefix}/{name}/fresh-store"),
+    for iteration in 0..iterations {
+        // A fresh store means missing objects, not a cold operating-system page cache.
+        let repo = workspace.join(format!("{name}-{iteration}"));
+        let store = Store::new(&repo)?;
+        let root = timed(
+            &format!("publish/{name}/fresh-store"),
+            iteration,
+            bytes,
+            files,
+            || publish(source, &store, Params::default(), false),
+        )?;
+        if expected.is_some_and(|old| old != root) {
+            return Err(invalid("non-deterministic publication"));
+        }
+        expected = Some(root);
+        for (verify, suffix) in [(Verify::Full, ""), (Verify::Fast, "-fast")] {
+            let store = store.clone().with_verify(verify);
+            let repeated = timed(
+                &format!("publish/{name}/existing-store{suffix}"),
                 iteration,
                 bytes,
                 files,
                 || publish(source, &store, Params::default(), false),
             )?;
-            if expected.is_some_and(|old| old != root) {
-                return Err(invalid("non-deterministic publication"));
+            if root != repeated {
+                return Err(invalid("repeated publication changed root"));
             }
-            expected = Some(root);
-            for (verify, suffix) in [(Verify::Full, ""), (Verify::Fast, "-fast")] {
-                let store = store.clone().with_verify(verify);
-                let repeated = timed(
-                    &format!("{prefix}/{name}/existing-store{suffix}"),
-                    iteration,
-                    bytes,
-                    files,
-                    || publish(source, &store, Params::default(), false),
-                )?;
-                if root != repeated {
-                    return Err(invalid("repeated publication changed root"));
-                }
-            }
-            fs::remove_dir_all(repo)?;
         }
+        fs::remove_dir_all(repo)?;
     }
     Ok(())
 }
 fn object_writes(data: &[u8], iterations: usize, workspace: &Path) -> Result<()> {
     let samples = &data[..1024 * 1024];
     for iteration in 0..iterations {
+        // Standalone writes publish one durable pack per object.
         let path = workspace.join(format!("objects-{iteration}"));
         let store = Store::new(&path)?;
-        for label in ["store/new-durable-chunks", "store/existing-verified-chunks"] {
+        for label in [
+            "store/standalone-new-chunks",
+            "store/existing-verified-chunks",
+        ] {
             timed(label, iteration, samples.len() as u64, 16, || {
                 for chunk in samples.chunks(65536) {
                     black_box(store.put_data(chunk)?);
@@ -129,7 +130,7 @@ fn object_writes(data: &[u8], iterations: usize, workspace: &Path) -> Result<()>
         let batched = Store::new(&batched_path)?;
         let _guard = batched.writer_lock()?;
         timed(
-            "store/batched-new-durable-chunks",
+            "store/batched-new-chunks",
             iteration,
             samples.len() as u64,
             16,
@@ -142,23 +143,6 @@ fn object_writes(data: &[u8], iterations: usize, workspace: &Path) -> Result<()>
             },
         )?;
         fs::remove_dir_all(batched_path)?;
-        let packed_path = workspace.join(format!("packed-objects-{iteration}"));
-        let packed = Store::create(&packed_path, Format::V2)?;
-        let _guard = packed.writer_lock()?;
-        timed(
-            "store/v2-pack-new-durable-chunks",
-            iteration,
-            samples.len() as u64,
-            16,
-            || {
-                let batch = packed.publication_batch()?;
-                for chunk in samples.chunks(65536) {
-                    black_box(batch.put_data(chunk)?);
-                }
-                batch.flush_publication()
-            },
-        )?;
-        fs::remove_dir_all(packed_path)?;
     }
     Ok(())
 }

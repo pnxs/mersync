@@ -13,6 +13,8 @@ pub fn invalid(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())
 }
 pub const FANOUT: usize = 128;
+/// Every metadata object encodes this schema version at map key 0.
+pub const SCHEMA_VERSION: u64 = 1;
 pub const MAX_METADATA: usize = 8 * 1024 * 1024;
 pub const MAX_CHUNK: usize = 1024 * 1024;
 pub const MAX_DEPTH: usize = 256;
@@ -175,7 +177,8 @@ pub enum Object {
     Snapshot {
         root: Id,
         params: Params,
-        #[serde(default)]
+        /// Whether any directory entry declares a hardlink group; lets readers skip
+        /// group validation for trees without links.
         hardlinks: bool,
     },
 }
@@ -276,7 +279,6 @@ impl Object {
         Ok(())
     }
     fn value(&self) -> Value {
-        let version = self.schema_version();
         let (typ, fields) = match self {
             Self::Directory {
                 metadata,
@@ -290,20 +292,15 @@ impl Object {
                         entries
                             .iter()
                             .map(|e| {
-                                let mut fields = vec![
+                                Value::Array(vec![
                                     Value::Text(e.name.clone()),
                                     Value::UInt(match e.kind {
                                         Kind::Directory => 1,
                                         Kind::File => 2,
                                     }),
                                     id_value(e.id),
-                                ];
-                                if version == 2 {
-                                    fields.push(
-                                        e.hardlink.clone().map(Value::Text).unwrap_or(Value::Null),
-                                    );
-                                }
-                                Value::Array(fields)
+                                    e.hardlink.clone().map(Value::Text).unwrap_or(Value::Null),
+                                ])
                             })
                             .collect(),
                     ),
@@ -349,12 +346,21 @@ impl Object {
                     ),
                 ],
             ),
-            Self::Snapshot { root, params, .. } => {
-                (4, vec![id_value(*root), params_value(*params)])
-            }
+            Self::Snapshot {
+                root,
+                params,
+                hardlinks,
+            } => (
+                4,
+                vec![
+                    id_value(*root),
+                    params_value(*params),
+                    Value::UInt(u64::from(*hardlinks)),
+                ],
+            ),
         };
         Value::Map(
-            [(0, Value::UInt(version)), (1, Value::UInt(typ))]
+            [(0, Value::UInt(SCHEMA_VERSION)), (1, Value::UInt(typ))]
                 .into_iter()
                 .chain(
                     fields
@@ -373,14 +379,10 @@ impl Object {
             return Err(invalid("unknown/missing map key"));
         }
         let mut v = fields.into_iter().map(|(_, v)| v);
-        let version = uint(v.next().ok_or_else(|| invalid("missing version"))?)?;
-        if !matches!(version, 1 | 2) {
+        if uint(v.next().ok_or_else(|| invalid("missing version"))?)? != SCHEMA_VERSION {
             return Err(invalid("unknown schema version"));
         }
         let typ = uint(v.next().ok_or_else(|| invalid("missing type"))?)?;
-        if version == 2 && !matches!(typ, 1 | 4) {
-            return Err(invalid("unsupported schema version for object type"));
-        }
         let mut next = || v.next().ok_or_else(|| invalid("missing field"));
         let obj = match typ {
             1 => Self::Directory {
@@ -388,17 +390,11 @@ impl Object {
                 entries: array(next()?)?
                     .into_iter()
                     .map(|v| {
-                        let (n, k, id, hardlink) = if version == 2 {
-                            let [n, k, id, link] = fixed::<4>(v)?;
-                            let link = match link {
-                                Value::Null => None,
-                                Value::Text(s) => Some(s),
-                                _ => return Err(invalid("invalid hardlink anchor")),
-                            };
-                            (n, k, id, link)
-                        } else {
-                            let [n, k, id] = fixed::<3>(v)?;
-                            (n, k, id, None)
+                        let [n, k, id, link] = fixed::<4>(v)?;
+                        let hardlink = match link {
+                            Value::Null => None,
+                            Value::Text(s) => Some(s),
+                            _ => return Err(invalid("invalid hardlink anchor")),
                         };
                         let Value::Text(name) = n else {
                             return Err(invalid("expected name"));
@@ -457,26 +453,18 @@ impl Object {
             4 => Self::Snapshot {
                 root: parse_id(next()?)?,
                 params: parse_params(next()?)?,
-                hardlinks: version == 2,
+                hardlinks: match uint(next()?)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("invalid hardlink flag")),
+                },
             },
             _ => return Err(invalid("unknown object type")),
         };
         if v.next().is_some() {
             return Err(invalid("unknown metadata field"));
         }
-        if obj.schema_version() != version {
-            return Err(invalid("noncanonical schema version"));
-        }
         Ok(obj)
-    }
-    fn schema_version(&self) -> u64 {
-        match self {
-            Self::Snapshot {
-                hardlinks: true, ..
-            } => 2,
-            Self::Directory { entries, .. } if entries.iter().any(|e| e.hardlink.is_some()) => 2,
-            _ => 1,
-        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -771,23 +759,13 @@ mod tests {
         let b = o.encode().unwrap();
         assert_eq!(Object::decode(&b, o.id().unwrap()).unwrap(), o);
         assert!(Object::decode(&b, Id([0; 32])).is_err());
+        assert_eq!(b[2], SCHEMA_VERSION as u8);
         let mut bad = b.clone();
-        bad[2] = 3;
+        bad[2] = 2;
         assert!(Object::decode(&bad, hash("snapshot", &bad)).is_err());
     }
     #[test]
-    fn hardlink_schema_roundtrips_and_rejects_unsafe_anchors() {
-        let snapshot = Object::Snapshot {
-            root: Id([7; 32]),
-            params: Params::default(),
-            hardlinks: true,
-        };
-        let bytes = snapshot.encode().unwrap();
-        assert_eq!(bytes[2], 2);
-        assert_eq!(
-            Object::decode(&bytes, snapshot.id().unwrap()).unwrap(),
-            snapshot
-        );
+    fn hardlink_anchors_roundtrip_and_reject_unsafe_paths() {
         let entry = Entry {
             name: "alias".into(),
             kind: Kind::File,
@@ -800,7 +778,6 @@ mod tests {
             pages: vec![],
         };
         let bytes = directory.encode().unwrap();
-        assert_eq!(bytes[2], 2);
         assert_eq!(
             Object::decode(&bytes, directory.id().unwrap()).unwrap(),
             directory

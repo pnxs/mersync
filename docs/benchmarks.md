@@ -3,8 +3,7 @@
 Build `cargo build --release --locked`, then run:
 
 ```sh
-python3 scripts/benchmark.py > benchmark-smoke.jsonl            # v2 store (default)
-python3 scripts/benchmark.py --format v1 > benchmark-smoke-v1.jsonl
+python3 scripts/benchmark.py > benchmark-smoke.jsonl
 python3 scripts/benchmark.py --full > benchmark-full.jsonl
 python3 scripts/benchmark.py --full --clients 1000 > benchmark-load.jsonl
 ```
@@ -17,7 +16,30 @@ Automated tests cover canonical encoding vectors/malformed inputs, deterministic
 
 Remaining fault-validation work: power loss at every fsync/rename boundary, real disk-full and permission-failure injection, and a production-sized concurrent sync load test. These are not claimed as validated by the unit/integration suite.
 
-## Measured smoke run (2026-10-08)
+## Publishing and hashing benchmark
+
+Run the isolated release benchmark (JSONL goes to stdout):
+
+```sh
+cargo bench -p mersync-publisher --bench hashing > hashing.jsonl
+MERSYNC_BENCH_MIB=256 MERSYNC_BENCH_FILES=2000 MERSYNC_BENCH_ITERATIONS=5 \
+  cargo bench -p mersync-publisher --bench hashing > hashing-large.jsonl
+# Optionally also publish a real, quiescent source to temporary stores:
+MERSYNC_BENCH_SOURCE=/absolute/path/to/source \
+  cargo bench -p mersync-publisher --bench hashing > hashing-source.jsonl
+```
+
+Defaults: 32 MiB of deterministic random data, 250 distinct 1 KiB files, three repetitions. It measures whole-file BLAKE3 in memory; content-defined chunking alone; chunking with both chunk and whole-file hashes; buffered file reads; new chunk writes (standalone one-object packs and one batched pack) and verified existing-object reads; and complete publishing into fresh and existing stores. Existing-store publishing is measured with full and fast verification (`-fast` cases). Publishing workloads include a large file, small files, eight identical independent copies, and eight source hardlinks. Roots must match across repeats. Fixture creation, store initialization and cleanup are excluded from timed regions; publication includes its locks, hardlink discovery, hashing, metadata construction, durable writes and final published reference.
+
+A fresh store has no objects; this **does not mean a cold OS page cache**. Source fixtures are freshly written and typically cached. The object-write case uses 16 distinct 64 KiB chunks (1 MiB total). Large/copy/hardlink rates use logical source bytes, so hardlink throughput reflects reading one inode for eight names, rather than physically hashing eight copies. Small-file rates are best compared as files/second. Custom-source rows leave byte/file rates null because their sizes are not surveyed separately. Configuration and chunk-distribution records accompany the measurements. The memory stages have no filesystem durability cost and cannot be treated as publishing throughput or subtracted to obtain exact phase timings.
+
+`TMPDIR` selects the temporary filesystem; use the source/store filesystem you want to measure. Bigger runs require proportionally more memory and temporary disk space. Do not run other write-heavy tests concurrently. The benchmark rejects zero settings and changed snapshot roots; it intentionally skips execution in debug builds. These are timing measurements, not performance assertions in the test suite.
+
+## Measurement history
+
+The sections below record measurements taken while the project still had a v1 store layout (one file per object) next to the pack layout. v1 has since been removed; the pack layout ("v2" below) is the only one. Case names in the recorded JSONL files predate the current benchmark: `publish-v2/` cases correspond to today's `publish/` cases.
+
+### Measured smoke run (2026-10-08)
 
 Historical measurements of the former client with a persistent content cache and retained payload generations: release binary, local Python static host, 1000 small files and a 16 MiB streamed random file. They do not describe the current direct-tree client with metadata-only caching.
 
@@ -33,26 +55,7 @@ In that run, incremental export from a fresh cache fetched the entire changed 16
 
 The full filesystem million-file / 1 GiB benchmark and 1000-client load run have not been executed. A generated million-file hierarchy is exercised in the automated scale test, with only 100 changed files and no content retrieval.
 
-## Publishing and hashing benchmark
-
-Run the isolated release benchmark (JSONL goes to stdout):
-
-```sh
-cargo bench -p mersync-publisher --bench hashing > hashing.jsonl
-MERSYNC_BENCH_MIB=256 MERSYNC_BENCH_FILES=2000 MERSYNC_BENCH_ITERATIONS=5 \
-  cargo bench -p mersync-publisher --bench hashing > hashing-large.jsonl
-# Optionally also publish a real, quiescent source to temporary stores:
-MERSYNC_BENCH_SOURCE=/absolute/path/to/source \
-  cargo bench -p mersync-publisher --bench hashing > hashing-source.jsonl
-```
-
-Defaults: 32 MiB of deterministic random data, 250 distinct 1 KiB files, three repetitions. It measures whole-file BLAKE3 in memory; content-defined chunking alone; chunking with both chunk and whole-file hashes; buffered file reads; new durable chunk-object writes (immediate, batched and v2 pack) and verified existing-object reads; and complete publishing into fresh and existing stores. Existing-store publishing is measured with full and fast verification (`-fast` cases). Case names starting with `publish/` use the v1 layout, and `publish-v2/` cases use packs. Publishing workloads include a large file, small files, eight identical independent copies, and eight source hardlinks. Roots must match across repeats. Fixture creation, store initialization and cleanup are excluded from timed regions; publication includes its locks, hardlink discovery, hashing, metadata construction, durable writes and final published reference.
-
-A fresh store has no objects; this **does not mean a cold OS page cache**. Source fixtures are freshly written and typically cached. The object-write case uses 16 distinct 64 KiB chunks (1 MiB total). Large/copy/hardlink rates use logical source bytes, so hardlink throughput reflects reading one inode for eight names, rather than physically hashing eight copies. Small-file rates are best compared as files/second. Custom-source rows leave byte/file rates null because their sizes are not surveyed separately. Configuration and chunk-distribution records accompany the measurements. The memory stages have no filesystem durability cost and cannot be treated as publishing throughput or subtracted to obtain exact phase timings.
-
-`TMPDIR` selects the temporary filesystem; use the source/store filesystem you want to measure. Bigger runs require proportionally more memory and temporary disk space. Do not run other write-heavy tests concurrently. The benchmark rejects zero settings and changed snapshot roots; it intentionally skips execution in debug builds. These are timing measurements, not performance assertions in the test suite.
-
-## Initial publisher performance review
+### Initial publisher performance review
 
 Before the optimization below, the source review identified these costs, in priority order:
 
@@ -105,7 +108,7 @@ Tests compare immediate and batched snapshot identities (including hardlinks, pa
 
 The new isolated batch case syncs 16 new 64 KiB objects in a median 0.0333 s versus 0.1854 s for immediate writes measured in the same optimized run (5.56×). Existing-store results do not uniformly improve: the independent-copy case increased from 0.200 to 0.266 s in the recorded comparison, while small-file repeat publishing improved. CPU scheduling, filesystem latency and three-repetition noise affect those small durations; an initial optimized trial measured 0.193 s for the independent-copy repeat. The substantial and repeated gain is fresh-object publication. There is no claim of a universal repeat-publish speedup, nor a change to the per-file hashing/reuse policy. The optimized runner includes 15 cases with three samples each; the original baseline has 14, before the batched-write case was added.
 
-## Second optimization round (2026-10-10)
+### Second optimization round (2026-10-10)
 
 The second round addresses the remaining items of the review above. Object identities, chunk boundaries and snapshot roots are unchanged; the benchmark rejects any root that differs between repetitions, layouts or verification modes.
 

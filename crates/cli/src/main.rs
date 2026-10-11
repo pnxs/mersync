@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use mersync_core::{Id, Params, Result, invalid};
-use mersync_store::{Format, Store, Verify, atomic_write, bounded_read, ensure_dir, lock};
+use mersync_store::{Store, Verify, atomic_write, bounded_read, ensure_dir, lock};
 use mersync_transport::{Source, UrlSource};
 use std::{
     io::{self, Write},
@@ -24,13 +24,6 @@ struct Cli {
 enum Mode {
     Snapshot,
     Incremental,
-}
-#[derive(Clone, Copy, ValueEnum)]
-enum StoreFormat {
-    /// One static file per object (v1/objects).
-    V1,
-    /// Objects in immutable packs fetched with HTTP Range requests (v2/packs).
-    V2,
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum VerifyExisting {
@@ -60,9 +53,6 @@ enum Command {
         mask_bits: u64,
         #[arg(long)]
         timestamps: bool,
-        /// Layout of a new store; an existing store keeps its layout [default: v2].
-        #[arg(long, value_enum)]
-        format: Option<StoreFormat>,
         /// How objects already in the store are checked before reuse.
         #[arg(long, value_enum, default_value = "full")]
         verify_existing: VerifyExisting,
@@ -187,21 +177,9 @@ fn run(cli: Cli) -> Result<()> {
             max_chunk,
             mask_bits,
             timestamps,
-            format,
             verify_existing,
         } => {
-            let existing = store.join("v1").exists() || store.join("v2").exists();
-            let store = match (existing, format) {
-                (true, None) => Store::new(store)?,
-                (_, format) => Store::create(
-                    store,
-                    match format {
-                        Some(StoreFormat::V1) => Format::V1,
-                        Some(StoreFormat::V2) | None => Format::V2,
-                    },
-                )?,
-            }
-            .with_verify(match verify_existing {
+            let store = Store::new(store)?.with_verify(match verify_existing {
                 VerifyExisting::Full => Verify::Full,
                 VerifyExisting::Fast => Verify::Fast,
             });
@@ -289,7 +267,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Diff { store, from, to } => {
             let mut store = Store::new(store)?;
             let _guard = store.writer_lock()?;
-            let version = mersync_sync::tree::report_version(&mut store, from, to)?;
+            let version = mersync_sync::tree::REPORT_VERSION;
             mersync_sync::tree::validate_hardlink_groups(&mut store, to)?;
             let mut out = io::stdout().lock();
             write!(
@@ -333,15 +311,7 @@ fn run(cli: Cli) -> Result<()> {
             let _cache_guard = store.writer_lock()?;
             let root =
                 mersync_sync::active_root(&output)?.ok_or_else(|| invalid("no active snapshot"))?;
-            mersync_sync::verify_tree(
-                &mut store,
-                root,
-                &if meta.join("root").exists() {
-                    output.clone()
-                } else {
-                    output.join("generations").join(root.to_string())
-                },
-            )?;
+            mersync_sync::verify_tree(&mut store, root, &output)?;
             print(serde_json::json!({"root":root,"clean":true}), json)
         }
         Command::Gc {
