@@ -641,3 +641,48 @@ fn gc_handles_partial_import_metadata_and_refuses_pending_snapshots() {
     s.clear_pending(root).unwrap();
     mersync_sync::gc::collect(&s, true).unwrap();
 }
+
+#[test]
+fn damaged_or_interrupted_installs_heal_on_next_sync() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("source");
+    fs::create_dir_all(src.join("dir")).unwrap();
+    let big: Vec<u8> = (0..600_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    fs::write(src.join("dir/big"), &big).unwrap();
+    fs::write(src.join("small"), b"small").unwrap();
+    let mut store = Store::new(t.path().join("repo")).unwrap();
+    let a = publish(&src, &store, Params::default(), false).unwrap();
+    let state = t.path().join("state");
+    let output = t.path().join("output");
+    sync_snapshot(&mut store, a, &state, &output).unwrap();
+
+    // A truncated file fails the cheap check, so the same target is rebuilt.
+    fs::write(output.join("small"), b"sm").unwrap();
+    let healed = sync_snapshot(&mut store, a, &state, &output).unwrap();
+    assert!(!healed.unchanged);
+    verify_tree(&mut store, a, &output).unwrap();
+
+    // Same-size corruption after an interrupted sync is found by the content check.
+    let mut damaged = big.clone();
+    damaged[1000] ^= 0xff;
+    fs::write(output.join("dir/big"), &damaged).unwrap();
+    atomic_write(
+        &state.join("journal.json"),
+        format!(r#"{{"target":"{a}","staging":".staging-interrupted"}}"#).as_bytes(),
+    )
+    .unwrap();
+    fs::create_dir_all(output.join(".mersync/.staging-interrupted")).unwrap();
+    sync_snapshot(&mut store, a, &state, &output).unwrap();
+    assert_eq!(fs::read(output.join("dir/big")).unwrap(), big);
+    assert!(!state.join("journal.json").exists());
+    verify_tree(&mut store, a, &output).unwrap();
+
+    // A missing file is rebuilt while moving to a new target.
+    fs::write(src.join("small"), b"changed").unwrap();
+    let b = publish(&src, &store, Params::default(), false).unwrap();
+    fs::remove_file(output.join("dir/big")).unwrap();
+    sync_snapshot(&mut store, b, &state, &output).unwrap();
+    assert_eq!(active_root(&output).unwrap(), Some(b));
+    assert_eq!(fs::read(output.join("dir/big")).unwrap(), big);
+    verify_tree(&mut store, b, &output).unwrap();
+}

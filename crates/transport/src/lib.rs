@@ -541,8 +541,17 @@ impl Source for UrlSource {
     }
     fn object(&mut self, id: Id) -> Result<Object> {
         if self.cache.contains(id)? {
-            self.metrics.objects_reused += 1;
-            return self.cache.object(id);
+            match self.cache.object(id) {
+                Ok(object) => {
+                    self.metrics.objects_reused += 1;
+                    return Ok(object);
+                }
+                // The cache is not fully durable: heal a damaged entry by refetching it.
+                Err(e) => {
+                    tracing::warn!(%id, %e, "discarding corrupt cached metadata");
+                    self.cache.forget_object(id)?;
+                }
+            }
         }
         if let Some(b) = self.stash.take(id) {
             return self.cache.import_object(id, &b);

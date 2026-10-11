@@ -147,9 +147,11 @@ fn file_url_sync_update_rollback_and_incremental_export() {
     }
     assert!(!output.join(".mersync/cache").exists());
     assert!(output.join(".mersync/metadata.db").is_file());
+    // The open connection above keeps SQLite's WAL companions next to the database.
     let state_names: std::collections::BTreeSet<_> = fs::read_dir(output.join(".mersync"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm"))
         .collect();
     assert_eq!(
         state_names,

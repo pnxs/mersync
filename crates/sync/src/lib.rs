@@ -2,7 +2,9 @@ pub mod gc;
 mod snapshot;
 pub mod tree;
 use mersync_core::{Id, Kind, MAX_DEPTH, Metadata, Object, Result, invalid};
-use mersync_store::{atomic_write, bounded_read, ensure_dir, lock, sync_dir, unique};
+use mersync_store::{
+    atomic_write, bounded_read, ensure_dir, lock, sync_dir, sync_filesystem, unique,
+};
 use mersync_transport::Source;
 pub use snapshot::{SyncResult, active_root, sync_snapshot};
 use std::{
@@ -29,7 +31,6 @@ fn apply_metadata(path: &Path, metadata: &Metadata, file: bool) -> Result<()> {
     if let Some((s, n)) = metadata.mtime {
         filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(s, n))?;
     }
-    File::open(path)?.sync_all()?;
     Ok(())
 }
 fn file_object(source: &mut dyn Source, id: Id) -> Result<(u64, Id, Option<Id>, Metadata)> {
@@ -88,11 +89,11 @@ pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<
     if written != size || Id(*hash.finalize().as_bytes()) != digest {
         return Err(invalid("reconstructed file digest/length mismatch"));
     }
-    f.sync_all()?;
     apply_metadata(path, &metadata, true)?;
     Ok(written)
 }
-fn check_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<()> {
+/// Check type, length and selected metadata; with `content`, also the digest and manifest.
+fn check_file(source: &mut dyn Source, id: Id, path: &Path, content: bool) -> Result<()> {
     let (size, digest, tree, metadata) = file_object(source, id)?;
     let m = fs::symlink_metadata(path)?;
     if !m.is_file() || m.len() != size {
@@ -107,6 +108,9 @@ fn check_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<()> {
             "file metadata mismatch: {}",
             path.display()
         )));
+    }
+    if !content {
+        return Ok(());
     }
     let mut f = OpenOptions::new()
         .read(true)
@@ -200,6 +204,7 @@ fn check_dir(
     depth: usize,
     prefix: &str,
     links: &mut HardlinkCheck,
+    content: bool,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(invalid("tree depth limit"));
@@ -228,10 +233,10 @@ fn check_dir(
             format!("{prefix}/{}", e.name)
         };
         match e.kind {
-            Kind::Directory => check_dir(source, e.id, &p, depth + 1, &relative, links)?,
+            Kind::Directory => check_dir(source, e.id, &p, depth + 1, &relative, links, content)?,
             Kind::File => {
                 if links.observe(e.hardlink.as_deref(), e.id, &relative, &p)? {
-                    check_file(source, e.id, &p)?;
+                    check_file(source, e.id, &p, content)?;
                 }
             }
         }
@@ -248,7 +253,16 @@ fn check_dir(
     }
     Ok(())
 }
+/// Verify a tree completely, including every file's content digest.
 pub fn verify_tree(source: &mut dyn Source, target: Id, path: &Path) -> Result<()> {
+    check_tree(source, target, path, true)
+}
+/// Verify layout, types, lengths, selected metadata and hardlinks without reading
+/// file contents.
+pub fn verify_tree_shallow(source: &mut dyn Source, target: Id, path: &Path) -> Result<()> {
+    check_tree(source, target, path, false)
+}
+fn check_tree(source: &mut dyn Source, target: Id, path: &Path, content: bool) -> Result<()> {
     let Object::Snapshot {
         root, hardlinks, ..
     } = source.object(target)?
@@ -256,7 +270,7 @@ pub fn verify_tree(source: &mut dyn Source, target: Id, path: &Path) -> Result<(
         return Err(invalid("expected Snapshot"));
     };
     let mut links = HardlinkCheck::default();
-    check_dir(source, root, path, 0, "", &mut links)?;
+    check_dir(source, root, path, 0, "", &mut links, content)?;
     links.finish(hardlinks)
 }
 
@@ -411,7 +425,8 @@ pub fn export_incremental(
         w.get_ref().sync_all()?;
         drop(w);
         fs::remove_file(spool)?;
-        fsync_tree(&stage)?;
+        // One filesystem flush makes every payload durable before publication.
+        mersync_store::sync_filesystem(&stage)?;
         fs::rename(&stage, &output)?;
         sync_dir(&parent)?;
         Ok(ExportResult {
@@ -425,19 +440,6 @@ pub fn export_incremental(
         fs::remove_dir_all(stage)?;
     }
     result
-}
-fn fsync_tree(path: &Path) -> Result<()> {
-    for e in fs::read_dir(path)? {
-        let e = e?;
-        if e.file_type()?.is_dir() {
-            fsync_tree(&e.path())?;
-        } else if e.file_type()?.is_file() {
-            File::open(e.path())?.sync_all()?;
-        } else {
-            return Err(invalid("unsafe staging entry"));
-        }
-    }
-    sync_dir(path)
 }
 fn verify_package(
     source: &mut dyn Source,
@@ -489,7 +491,7 @@ fn verify_package(
                         ensure_dir(marker.parent().unwrap())?;
                         File::create(marker)?;
                         if links.observe(c.hardlink.as_deref(), c.new.unwrap(), &c.path, &p)? {
-                            check_file(source, c.new.unwrap(), &p)?;
+                            check_file(source, c.new.unwrap(), &p, true)?;
                         }
                     }
                     Kind::Directory => {

@@ -38,7 +38,7 @@ impl Store {
         if version > 2 {
             return Err(invalid("unsupported metadata database version"));
         }
-        conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
             CREATE TABLE IF NOT EXISTS objects (id BLOB PRIMARY KEY CHECK(length(id)=32), bytes BLOB NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS refs (kind TEXT NOT NULL, id BLOB NOT NULL CHECK(length(id)=32), PRIMARY KEY(kind,id)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS pack_indexes (id BLOB PRIMARY KEY CHECK(length(id)=32)) WITHOUT ROWID;
@@ -120,6 +120,13 @@ impl Store {
             c.execute("INSERT INTO objects VALUES (?1,?2)", params![&id.0[..], b])
                 .map_err(sql)?;
         }
+        Ok(())
+    }
+    /// Drop a cached metadata object, e.g. one that failed verification.
+    pub fn forget_object(&self, id: Id) -> Result<()> {
+        self.connection()?
+            .execute("DELETE FROM objects WHERE id=?1", params![&id.0[..]])
+            .map_err(sql)?;
         Ok(())
     }
     pub fn contains(&self, id: Id) -> Result<bool> {
