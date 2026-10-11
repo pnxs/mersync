@@ -9,4 +9,5 @@ rust-version.workspace = true
 mersync-core.workspace = true
 
 [dev-dependencies]
+mersync-testkit.workspace = true
 tempfile.workspace = true

@@ -82,15 +82,7 @@ fn file_url_sync_update_rollback_and_incremental_export() {
     fs::write(src.join("hello"), b"old").unwrap();
     fs::write(src.join("removed"), b"removed").unwrap();
     fs::write(src.join("stable"), b"unchanged").unwrap();
-    let mut seed = 123u64;
-    let mut big: Vec<u8> = (0..2 * 1024 * 1024)
-        .map(|_| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed as u8
-        })
-        .collect();
+    let mut big = mersync_testkit::pseudo_random(123, 2 * 1024 * 1024);
     fs::write(src.join("big"), &big).unwrap();
     let publish = || {
         run(&[

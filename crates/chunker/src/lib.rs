@@ -101,15 +101,7 @@ mod tests {
         c
     }
     fn input(n: usize) -> Vec<u8> {
-        let mut s = 19u64;
-        (0..n)
-            .map(|_| {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                s as u8
-            })
-            .collect()
+        mersync_testkit::pseudo_random(19, n)
     }
     /// The byte-at-a-time recurrence the fast path must reproduce exactly.
     fn reference(data: &[u8], params: Params) -> Vec<usize> {

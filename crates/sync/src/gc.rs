@@ -13,29 +13,17 @@ fn mark(store: &Store, id: Id, marks: &Path, depth: usize) -> Result<()> {
         return Ok(());
     }
     File::create(marker)?;
-    match store.object(id)? {
-        Object::Snapshot { root, .. } => mark(store, root, marks, depth + 1)?,
-        Object::Directory { entries, pages, .. } => {
-            for id in entries.iter().map(|e| e.id).chain(pages) {
-                mark(store, id, marks, depth + 1)?;
+    let object = store.object(id)?;
+    if let Object::ChunkListNode { leaves, .. } = &object {
+        for c in leaves {
+            if !store.contains(c.id)? {
+                return Err(invalid("retained snapshot has missing content"));
             }
+            File::create(marks.join(c.id.to_string()))?;
         }
-        Object::File { tree, .. } => {
-            if let Some(id) = tree {
-                mark(store, id, marks, depth + 1)?;
-            }
-        }
-        Object::ChunkListNode { leaves, branches } => {
-            for b in branches {
-                mark(store, b.id, marks, depth + 1)?;
-            }
-            for c in leaves {
-                if !store.contains(c.id)? {
-                    return Err(invalid("retained snapshot has missing content"));
-                }
-                File::create(marks.join(c.id.to_string()))?;
-            }
-        }
+    }
+    for child in object.children() {
+        mark(store, child, marks, depth + 1)?;
     }
     Ok(())
 }
@@ -106,23 +94,8 @@ fn mark_database(
     if !live.insert(id) || !store.contains(id)? {
         return Ok(());
     }
-    match store.object(id)? {
-        Object::Snapshot { root, .. } => mark_database(store, root, live, depth + 1)?,
-        Object::Directory { entries, pages, .. } => {
-            for e in entries {
-                mark_database(store, e.id, live, depth + 1)?;
-            }
-            for id in pages {
-                mark_database(store, id, live, depth + 1)?;
-            }
-        }
-        Object::File { tree: Some(id), .. } => mark_database(store, id, live, depth + 1)?,
-        Object::ChunkListNode { branches, .. } => {
-            for b in branches {
-                mark_database(store, b.id, live, depth + 1)?;
-            }
-        }
-        _ => {}
+    for child in store.object(id)?.children() {
+        mark_database(store, child, live, depth + 1)?;
     }
     Ok(())
 }

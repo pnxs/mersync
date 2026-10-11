@@ -156,11 +156,7 @@ pub(super) fn materialize_reusing_file(
     }
     // A missing or replaced predecessor (e.g. after an interrupted sync) is rebuilt
     // from the source alone.
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(0x20000)
-        .open(original)
-    {
+    let file = match open_nofollow(original) {
         Ok(file) if file.metadata()?.is_file() => file,
         _ => return materialize_file(source, id, path),
     };
@@ -291,7 +287,7 @@ fn finish_install(
         // One flush makes the installed tree durable before the root marker names it.
         sync_filesystem(output)?;
         source.retain(journal.target)?;
-        atomic_write(&pointer, format!("{}\n", journal.target).as_bytes())?;
+        write_ref(&pointer, journal.target)?;
     }
     // After the root marker is durable, interrupted cleanup may safely be repeated.
     for path in [backup, stage] {
@@ -337,19 +333,19 @@ pub fn sync_snapshot(
     let config = state.join("output.json");
     if config.exists() {
         let stored: PathBuf =
-            serde_json::from_slice(&bounded_read(&config, 65536)?).map_err(json_error)?;
+            serde_json::from_slice(&bounded_read(&config, 65536)?).or_invalid()?;
         if stored != output {
             return Err(invalid("state belongs to another output"));
         }
     } else {
-        atomic_write(&config, &serde_json::to_vec(&output).map_err(json_error)?)?;
+        atomic_write(&config, &serde_json::to_vec(&output).or_invalid()?)?;
     }
     let journal_path = state.join("journal.json");
     // After an interrupted sync the installed files are checked by content.
     let recovered = journal_path.exists();
     if recovered {
         let journal: Journal =
-            serde_json::from_slice(&bounded_read(&journal_path, 65536)?).map_err(json_error)?;
+            serde_json::from_slice(&bounded_read(&journal_path, 65536)?).or_invalid()?;
         let (stage, _) = transaction_paths(&meta, &journal)?;
         if journal.phase == Phase::Installing {
             finish_install(source, &journal, &output, &meta)?;
@@ -422,10 +418,7 @@ pub fn sync_snapshot(
         staging: format!(".staging-{}", unique()),
     };
     let (stage, _) = transaction_paths(&meta, &journal)?;
-    atomic_write(
-        &journal_path,
-        &serde_json::to_vec(&journal).map_err(json_error)?,
-    )?;
+    atomic_write(&journal_path, &serde_json::to_vec(&journal).or_invalid()?)?;
     source.pending(target)?;
     let bytes_written = stage_dir(
         source,
@@ -445,17 +438,11 @@ pub fn sync_snapshot(
     // Staged data must be durable before installation starts moving entries.
     sync_filesystem(&stage)?;
     journal.phase = Phase::Installing;
-    atomic_write(
-        &journal_path,
-        &serde_json::to_vec(&journal).map_err(json_error)?,
-    )?;
+    atomic_write(&journal_path, &serde_json::to_vec(&journal).or_invalid()?)?;
     if !trusted {
         // Healing may target the installed root; without its marker the install runs
         // (and is replayed from the journal if interrupted).
-        match fs::remove_file(meta.join("root")) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
+        remove_if_present(&meta.join("root"))?;
     }
     finish_install(source, &journal, &output, &meta)?;
     fs::remove_file(journal_path)?;
@@ -544,7 +531,7 @@ mod tests {
                 }
             }
             if checkpoint >= 5 {
-                atomic_write(&meta.join("root"), format!("{b}\n").as_bytes()).unwrap();
+                write_ref(&meta.join("root"), b).unwrap();
             }
             if checkpoint == 6 {
                 fs::remove_file(backup.join("alpha")).unwrap();

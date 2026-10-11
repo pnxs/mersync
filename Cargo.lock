@@ -727,6 +727,7 @@ name = "mersync-chunker"
 version = "0.1.0"
 dependencies = [
  "mersync-core",
+ "mersync-testkit",
  "tempfile",
 ]
 
@@ -739,6 +740,7 @@ dependencies = [
  "mersync-publisher",
  "mersync-store",
  "mersync-sync",
+ "mersync-testkit",
  "mersync-transport",
  "serde_json",
  "tempfile",
@@ -762,6 +764,7 @@ dependencies = [
  "mersync-chunker",
  "mersync-core",
  "mersync-store",
+ "mersync-testkit",
  "serde_json",
  "tempfile",
 ]
@@ -786,6 +789,7 @@ dependencies = [
  "mersync-core",
  "mersync-publisher",
  "mersync-store",
+ "mersync-testkit",
  "mersync-transport",
  "serde",
  "serde_json",
@@ -794,11 +798,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mersync-testkit"
+version = "0.1.0"
+dependencies = [
+ "mersync-core",
+ "mersync-store",
+]
+
+[[package]]
 name = "mersync-transport"
 version = "0.1.0"
 dependencies = [
  "mersync-core",
  "mersync-store",
+ "mersync-testkit",
  "reqwest",
  "serde",
  "tempfile",

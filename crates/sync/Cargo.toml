@@ -16,4 +16,5 @@ filetime.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+mersync-testkit.workspace = true
 tempfile.workspace = true

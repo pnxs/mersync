@@ -23,17 +23,6 @@ fn setup() -> (tempfile::TempDir, PathBuf, Store) {
     let store = Store::new(t.path().join("repo")).unwrap();
     (t, src, store)
 }
-/// Overwrite the start of a stored object in place, simulating store corruption.
-fn overwrite(s: &Store, id: Id, bytes: &[u8]) {
-    use std::os::unix::fs::FileExt;
-    let loc = s.locate(id).unwrap().unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(s.root.join(mersync_store::pack_url(loc.pack, "pack")))
-        .unwrap()
-        .write_all_at(bytes, loc.offset)
-        .unwrap();
-}
 fn publish_root(src: &Path, s: &Store) -> Id {
     publish(src, s, Params::default(), false).unwrap()
 }
@@ -411,7 +400,7 @@ fn corrupted_chunks_and_invalid_branch_totals_fail_before_activation() {
     let Object::ChunkListNode { leaves, .. } = s.object(root).unwrap() else {
         panic!()
     };
-    overwrite(&s, leaves[0].id, b"bad");
+    mersync_testkit::overwrite(&s, leaves[0].id, b"bad");
     assert!(sync_snapshot(&mut s, a, &t.path().join("state"), &t.path().join("output")).is_err());
     assert_eq!(active_root(&t.path().join("output")).unwrap(), None);
 }
@@ -452,23 +441,8 @@ fn gc_keeps_retained_roots_and_prunes_cached_metadata() {
     fn copy(s: &Store, m: &Store, id: Id) {
         let obj = s.object(id).unwrap();
         m.put_object(&obj).unwrap();
-        match obj {
-            Object::Snapshot { root, .. } => copy(s, m, root),
-            Object::Directory { entries, pages, .. } => {
-                for id in entries.iter().map(|e| e.id).chain(pages) {
-                    copy(s, m, id);
-                }
-            }
-            Object::File { tree, .. } => {
-                if let Some(t) = tree {
-                    copy(s, m, t);
-                }
-            }
-            Object::ChunkListNode { branches, .. } => {
-                for b in branches {
-                    copy(s, m, b.id);
-                }
-            }
+        for child in obj.children() {
+            copy(s, m, child);
         }
     }
     copy(&s, &cache, root);

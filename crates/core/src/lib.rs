@@ -12,6 +12,15 @@ pub enum Error {
 pub fn invalid(msg: impl Into<String>) -> Error {
     Error::Invalid(msg.into())
 }
+/// Turn any displayable error into `Error::Invalid` carrying its message.
+pub trait OrInvalid<T> {
+    fn or_invalid(self) -> Result<T>;
+}
+impl<T, E: fmt::Display> OrInvalid<T> for std::result::Result<T, E> {
+    fn or_invalid(self) -> Result<T> {
+        self.map_err(|e| invalid(e.to_string()))
+    }
+}
 pub const FANOUT: usize = 128;
 /// Every metadata object encodes this schema version at map key 0.
 pub const SCHEMA_VERSION: u64 = 1;
@@ -277,6 +286,20 @@ impl Object {
             Self::Snapshot { params, .. } => params.validate()?,
         }
         Ok(())
+    }
+    /// IDs of the metadata objects this object refers to. Data chunks of a chunk
+    /// list's leaves are not included.
+    pub fn children(&self) -> Vec<Id> {
+        match self {
+            Self::Snapshot { root, .. } => vec![*root],
+            Self::Directory { entries, pages, .. } => entries
+                .iter()
+                .map(|e| e.id)
+                .chain(pages.iter().copied())
+                .collect(),
+            Self::File { tree, .. } => tree.iter().copied().collect(),
+            Self::ChunkListNode { branches, .. } => branches.iter().map(|b| b.id).collect(),
+        }
     }
     fn value(&self) -> Value {
         let (typ, fields) = match self {

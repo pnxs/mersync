@@ -12,6 +12,7 @@ mersync-store.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+mersync-testkit.workspace = true
 tempfile.workspace = true
 
 [[bench]]

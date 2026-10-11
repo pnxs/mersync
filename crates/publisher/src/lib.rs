@@ -1,12 +1,13 @@
 use mersync_core::{
-    Branch, Chunk, Entry, FANOUT, Id, Kind, MAX_DEPTH, Metadata, Object, Params, Result, invalid,
+    Branch, Chunk, Entry, FANOUT, Id, Kind, MAX_DEPTH, Metadata, Object, OrInvalid, Params, Result,
+    invalid,
 };
-use mersync_store::{Store, unique};
+use mersync_store::{Store, open_nofollow, unique};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -103,90 +104,97 @@ impl Hardlinks {
     }
 }
 
-struct ChunkTree<'a> {
-    store: &'a Store,
-    leaves: Vec<Chunk>,
-    levels: Vec<Vec<Branch>>,
+/// Builds a bounded-fanout tree bottom-up: items are grouped into leaf nodes of at
+/// most `FANOUT`, and node references into parent nodes, writing each node as soon
+/// as it fills. `finish` returns the references of the top level for the caller to
+/// close the tree.
+struct Fanout<L, R, FL, FB> {
+    leaves: Vec<L>,
+    levels: Vec<Vec<R>>,
+    leaf: FL,
+    branch: FB,
 }
-impl<'a> ChunkTree<'a> {
-    fn new(store: &'a Store) -> Self {
+impl<L, R, FL, FB> Fanout<L, R, FL, FB>
+where
+    FL: FnMut(Vec<L>) -> Result<R>,
+    FB: FnMut(Vec<R>) -> Result<R>,
+{
+    fn new(leaf: FL, branch: FB) -> Self {
         Self {
-            store,
             leaves: vec![],
             levels: vec![],
+            leaf,
+            branch,
         }
     }
-    fn branch(&self, children: Vec<Branch>) -> Result<Branch> {
-        let bytes = children.iter().try_fold(0u64, |a, b| {
-            a.checked_add(b.bytes)
-                .ok_or_else(|| invalid("chunk bytes overflow"))
-        })?;
-        let chunks = children.iter().try_fold(0u64, |a, b| {
-            a.checked_add(b.chunks)
-                .ok_or_else(|| invalid("chunk count overflow"))
-        })?;
-        Ok(Branch {
-            id: self.store.put_object(&Object::ChunkListNode {
-                leaves: vec![],
-                branches: children,
-            })?,
-            bytes,
-            chunks,
-        })
-    }
-    fn push(&mut self, b: Branch, level: usize) -> Result<()> {
-        if self.levels.len() <= level {
-            self.levels.push(vec![]);
-        }
-        self.levels[level].push(b);
-        if self.levels[level].len() == FANOUT {
-            let children = std::mem::take(&mut self.levels[level]);
-            let b = self.branch(children)?;
-            self.push(b, level + 1)?;
-        }
-        Ok(())
-    }
-    fn flush(&mut self) -> Result<()> {
-        if self.leaves.is_empty() {
-            return Ok(());
-        }
-        let leaves = std::mem::take(&mut self.leaves);
-        let bytes = leaves.iter().map(|c| c.length).sum();
-        let chunks = leaves.len() as u64;
-        let id = self.store.put_object(&Object::ChunkListNode {
-            leaves,
-            branches: vec![],
-        })?;
-        self.push(Branch { id, bytes, chunks }, 0)
-    }
-    fn add(&mut self, c: Chunk) -> Result<()> {
-        self.leaves.push(c);
+    fn add(&mut self, item: L) -> Result<()> {
+        self.leaves.push(item);
         if self.leaves.len() == FANOUT {
             self.flush()?;
         }
         Ok(())
     }
-    fn finish(mut self) -> Result<Option<Id>> {
+    fn flush(&mut self) -> Result<()> {
+        if !self.leaves.is_empty() {
+            let node = (self.leaf)(std::mem::take(&mut self.leaves))?;
+            self.push(node, 0)?;
+        }
+        Ok(())
+    }
+    fn push(&mut self, node: R, level: usize) -> Result<()> {
+        if self.levels.len() <= level {
+            self.levels.push(vec![]);
+        }
+        self.levels[level].push(node);
+        if self.levels[level].len() == FANOUT {
+            let node = (self.branch)(std::mem::take(&mut self.levels[level]))?;
+            self.push(node, level + 1)?;
+        }
+        Ok(())
+    }
+    /// Close partial nodes below the top level; returns the top level's references
+    /// (empty when nothing was added).
+    fn finish(mut self) -> Result<(Vec<R>, FB)> {
         self.flush()?;
         let mut i = 0;
         while i < self.levels.len() {
-            let children = std::mem::take(&mut self.levels[i]);
-            if children.is_empty() {
-                i += 1;
-                continue;
-            }
+            let nodes = std::mem::take(&mut self.levels[i]);
             if i + 1 == self.levels.len() {
-                if children.len() == 1 {
-                    return Ok(Some(children[0].id));
-                }
-                return Ok(Some(self.branch(children)?.id));
+                return Ok((nodes, self.branch));
             }
-            let b = self.branch(children)?;
-            self.push(b, i + 1)?;
+            if !nodes.is_empty() {
+                let node = (self.branch)(nodes)?;
+                self.push(node, i + 1)?;
+            }
             i += 1;
         }
-        Ok(None)
+        Ok((vec![], self.branch))
     }
+}
+/// A chunk list leaf node over consecutive chunks.
+fn chunk_leaf(store: &Store, leaves: Vec<Chunk>) -> Result<Branch> {
+    let bytes = leaves.iter().map(|c| c.length).sum();
+    let chunks = leaves.len() as u64;
+    let id = store.put_object(&Object::ChunkListNode {
+        leaves,
+        branches: vec![],
+    })?;
+    Ok(Branch { id, bytes, chunks })
+}
+/// A chunk list branch node; byte and chunk totals are summed from its children.
+fn chunk_branch(store: &Store, children: Vec<Branch>) -> Result<Branch> {
+    let sum = |f: fn(&Branch) -> u64, what: &str| {
+        children.iter().try_fold(0u64, |a, b| {
+            a.checked_add(f(b))
+                .ok_or_else(|| invalid(format!("chunk {what} overflow")))
+        })
+    };
+    let (bytes, chunks) = (sum(|b| b.bytes, "bytes")?, sum(|b| b.chunks, "count")?);
+    let id = store.put_object(&Object::ChunkListNode {
+        leaves: vec![],
+        branches: children,
+    })?;
+    Ok(Branch { id, bytes, chunks })
 }
 fn publish_file(
     path: &Path,
@@ -209,15 +217,12 @@ fn publish_file(
     if let Some(id) = group.as_ref().and_then(|g| g.file) {
         return Ok((id, hardlink, multiple));
     }
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(0x20000)
-        .open(path)?;
+    let mut f = open_nofollow(path)?;
     if !unchanged(&before, &f.metadata()?) {
         return Err(invalid("source file replaced before read"));
     }
     let mut size = 0u64;
-    let mut tree = ChunkTree::new(store);
+    let mut tree = Fanout::new(|l| chunk_leaf(store, l), |b| chunk_branch(store, b));
     let mut chunk = |bytes: &[u8]| {
         size = size
             .checked_add(bytes.len() as u64)
@@ -267,7 +272,14 @@ fn publish_file(
     let id = store.put_object(&Object::File {
         size,
         digest: Id(*digest.as_bytes()),
-        tree: tree.finish()?,
+        tree: {
+            let (mut top, mut branch) = tree.finish()?;
+            match top.len() {
+                0 => None,
+                1 => Some(top.remove(0).id),
+                _ => Some(branch(top)?.id),
+            }
+        },
         params,
         metadata: selected(&before, timestamps, true),
     })?;
@@ -291,12 +303,10 @@ fn read_entry(reader: &mut BufReader<File>) -> Result<Option<Entry>> {
     if s.len() > 65536 {
         return Err(invalid("sort record limit"));
     }
-    Ok(Some(
-        serde_json::from_str(&s).map_err(|e| invalid(e.to_string()))?,
-    ))
+    Ok(Some(serde_json::from_str(&s).or_invalid()?))
 }
 fn write_entry(writer: &mut impl Write, e: &Entry) -> Result<()> {
-    serde_json::to_writer(&mut *writer, e).map_err(|e| invalid(e.to_string()))?;
+    serde_json::to_writer(&mut *writer, e).or_invalid()?;
     writer.write_all(b"\n")?;
     Ok(())
 }
@@ -323,73 +333,6 @@ fn merge(runs: &[PathBuf], out: &Path) -> Result<()> {
     }
     w.flush()?;
     Ok(())
-}
-struct Entries<'a> {
-    store: &'a Store,
-    entries: Vec<Entry>,
-    levels: Vec<Vec<Id>>,
-}
-impl<'a> Entries<'a> {
-    fn page(&self, entries: Vec<Entry>, pages: Vec<Id>) -> Result<Id> {
-        self.store.put_object(&Object::Directory {
-            metadata: Metadata::default(),
-            entries,
-            pages,
-        })
-    }
-    fn push(&mut self, id: Id, level: usize) -> Result<()> {
-        if self.levels.len() <= level {
-            self.levels.push(vec![]);
-        }
-        self.levels[level].push(id);
-        if self.levels[level].len() == FANOUT {
-            let pages = std::mem::take(&mut self.levels[level]);
-            let id = self.page(vec![], pages)?;
-            self.push(id, level + 1)?;
-        }
-        Ok(())
-    }
-    fn flush(&mut self) -> Result<()> {
-        if !self.entries.is_empty() {
-            let entries = std::mem::take(&mut self.entries);
-            let id = self.page(entries, vec![])?;
-            self.push(id, 0)?;
-        }
-        Ok(())
-    }
-    fn add(&mut self, e: Entry) -> Result<()> {
-        self.entries.push(e);
-        if self.entries.len() == FANOUT {
-            self.flush()?;
-        }
-        Ok(())
-    }
-    fn finish(mut self, metadata: Metadata) -> Result<Id> {
-        self.flush()?;
-        let mut i = 0;
-        while i < self.levels.len() {
-            let pages = std::mem::take(&mut self.levels[i]);
-            if pages.is_empty() {
-                i += 1;
-                continue;
-            }
-            if i + 1 == self.levels.len() {
-                return self.store.put_object(&Object::Directory {
-                    metadata,
-                    entries: vec![],
-                    pages,
-                });
-            }
-            let id = self.page(vec![], pages)?;
-            self.push(id, i + 1)?;
-            i += 1;
-        }
-        self.store.put_object(&Object::Directory {
-            metadata,
-            entries: vec![],
-            pages: vec![],
-        })
-    }
 }
 struct Published {
     id: Id,
@@ -481,11 +424,16 @@ fn publish_dir(
                 flush(&mut buffer, &mut runs)?;
             }
         }
-        let mut tree = Entries {
-            store,
-            entries: vec![],
-            levels: vec![],
+        // Entries are grouped into neutral-metadata pages; the directory object
+        // itself always refers to the top-level pages.
+        let page = |entries, pages| {
+            store.put_object(&Object::Directory {
+                metadata: Metadata::default(),
+                entries,
+                pages,
+            })
         };
+        let mut tree = Fanout::new(|e| page(e, vec![]), |p| page(vec![], p));
         if runs.is_empty() {
             buffer.sort_by(|a, b| a.name.cmp(&b.name));
             for pair in buffer.windows(2) {
@@ -529,7 +477,12 @@ fn publish_dir(
                 .reuse
                 .extend(link_free.into_iter().map(|(p, m, id)| (p, (m, id))));
         }
-        let id = tree.finish(selected(&before, timestamps, false))?;
+        let (pages, _) = tree.finish()?;
+        let id = store.put_object(&Object::Directory {
+            metadata: selected(&before, timestamps, false),
+            entries: vec![],
+            pages,
+        })?;
         Ok((id, linked))
     })();
     let cleanup = temp.map_or(Ok(()), fs::remove_dir_all);

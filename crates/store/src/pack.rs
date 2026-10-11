@@ -173,19 +173,13 @@ pub fn parse_list(b: &[u8]) -> Result<BTreeSet<Id>> {
 pub(super) struct Index {
     db: Mutex<Connection>,
 }
-fn sql(e: rusqlite::Error) -> mersync_core::Error {
-    invalid(format!("pack index database: {e}"))
-}
-fn blob(b: Vec<u8>) -> Result<Id> {
-    Ok(Id(b.try_into().map_err(|_| invalid("invalid index ID"))?))
-}
 type Row = (Vec<u8>, u64, u32);
 fn location(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Row> {
     Ok((row.get(at)?, row.get(at + 1)?, row.get(at + 2)?))
 }
 fn to_location((pack, offset, length): Row) -> Result<Location> {
     Ok(Location {
-        pack: blob(pack)?,
+        pack: blob_id(pack)?,
         offset,
         length,
     })
@@ -222,7 +216,7 @@ impl Index {
             let mut stmt = c.prepare("SELECT id FROM indexes").map_err(sql)?;
             stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))
                 .map_err(sql)?
-                .map(|r| blob(r.map_err(sql)?))
+                .map(|r| blob_id(r.map_err(sql)?))
                 .collect::<Result<BTreeSet<_>>>()?
         };
         if indexed == list {
@@ -273,7 +267,7 @@ impl Index {
         .map_err(sql)?
         .map(|r| {
             let (id, n) = r.map_err(sql)?;
-            Ok((blob(id)?, n))
+            Ok((blob_id(id)?, n))
         })
         .collect()
     }
@@ -307,7 +301,7 @@ impl Index {
             .map_err(sql)?;
         stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))
             .map_err(sql)?
-            .map(|r| blob(r.map_err(sql)?))
+            .map(|r| blob_id(r.map_err(sql)?))
             .collect()
     }
     fn query(&self, sql_text: &str, args: impl rusqlite::Params) -> Result<Vec<(Id, Location)>> {
@@ -317,7 +311,7 @@ impl Index {
             .map_err(sql)?
             .map(|r| {
                 let (id, loc) = r.map_err(sql)?;
-                Ok((blob(id)?, to_location(loc)?))
+                Ok((blob_id(id)?, to_location(loc)?))
             })
             .collect()
     }
@@ -402,12 +396,6 @@ pub(super) fn read_index(root: &Path, name: Id) -> Result<PackIndex> {
         &bounded_read(&pack_path(root, name, "idx"), MAX_INDEX_BYTES)?,
         name,
     )
-}
-fn remove_if_present(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
 }
 /// Write a file durably under `dir` without syncing `dir` itself.
 fn write_synced(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
@@ -507,11 +495,7 @@ impl Store {
             return Err(invalid("pack is not a regular file"));
         }
         let mut b = vec![0; loc.length as usize];
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(0x20000)
-            .open(path)?
-            .read_exact_at(&mut b, loc.offset)?;
+        open_nofollow(path)?.read_exact_at(&mut b, loc.offset)?;
         Ok(b)
     }
     pub(super) fn pack_contains(&self, id: Id) -> Result<bool> {
@@ -695,10 +679,7 @@ impl Store {
             let mut created = BTreeSet::new();
             let mut writer: Option<Writer> = None;
             for pack in &rewrite {
-                let file = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(0x20000)
-                    .open(pack_path(&self.root, *pack, "pack"))?;
+                let file = open_nofollow(pack_path(&self.root, *pack, "pack"))?;
                 for (id, loc) in index.in_pack(*pack)? {
                     if !live(id)? {
                         continue;

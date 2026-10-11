@@ -5,10 +5,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-fn sql(e: rusqlite::Error) -> mersync_core::Error {
-    invalid(format!("metadata database: {e}"))
-}
-
 impl Store {
     /// Open the client's metadata-only database.
     pub fn metadata(root: impl Into<PathBuf>) -> Result<Self> {
@@ -67,16 +63,7 @@ impl Store {
             return Ok(guard);
         }
         ensure_dir(&self.root)?;
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .custom_flags(0x20000)
-            .open(self.root.join("metadata.lock"))?;
-        f.try_lock()
-            .map_err(|e| invalid(format!("metadata lock busy: {e}")))?;
-        Ok(f)
+        lock_file(&self.root.join("metadata.lock"))
     }
     fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.db
@@ -146,7 +133,7 @@ impl Store {
         let rows = stmt
             .query_map([], |r| r.get::<_, Vec<u8>>(0))
             .map_err(sql)?;
-        rows.map(|r| Self::blob_id(r.map_err(sql)?)).collect()
+        rows.map(|r| blob_id(r.map_err(sql)?)).collect()
     }
     /// Cache a validated index of a v2 source.
     pub fn add_index(&self, name: Id, index: &PackIndex) -> Result<()> {
@@ -199,7 +186,7 @@ impl Store {
                 .map_err(sql)?
         };
         for name in names {
-            self.forget_index(Self::blob_id(name)?)?;
+            self.forget_index(blob_id(name)?)?;
         }
         Ok(())
     }
@@ -220,7 +207,7 @@ impl Store {
             .map_err(sql)?
             .map(|(pack, offset, length)| {
                 Ok(Location {
-                    pack: Self::blob_id(pack)?,
+                    pack: blob_id(pack)?,
                     offset,
                     length,
                 })
@@ -246,7 +233,7 @@ impl Store {
         .map_err(sql)?
         .map(|r| {
             let (id, offset, length) = r.map_err(sql)?;
-            Ok((Self::blob_id(id)?, offset, length))
+            Ok((blob_id(id)?, offset, length))
         })
         .collect()
     }
@@ -268,12 +255,7 @@ impl Store {
         let rows = stmt
             .query_map([kind], |r| r.get::<_, Vec<u8>>(0))
             .map_err(sql)?;
-        rows.map(|r| Self::blob_id(r.map_err(sql)?)).collect()
-    }
-    fn blob_id(b: Vec<u8>) -> Result<Id> {
-        Ok(Id(b
-            .try_into()
-            .map_err(|_| invalid("invalid database object ID"))?))
+        rows.map(|r| blob_id(r.map_err(sql)?)).collect()
     }
     pub fn metadata_objects(&self) -> Result<Vec<(Id, u64)>> {
         let c = self.connection()?;
@@ -285,7 +267,7 @@ impl Store {
             .map_err(sql)?;
         rows.map(|r| {
             let (id, len) = r.map_err(sql)?;
-            Ok((Self::blob_id(id)?, len))
+            Ok((blob_id(id)?, len))
         })
         .collect()
     }
@@ -297,7 +279,7 @@ impl Store {
             let ids = stmt
                 .query_map([], |r| r.get::<_, Vec<u8>>(0))
                 .map_err(sql)?
-                .map(|r| Self::blob_id(r.map_err(sql)?))
+                .map(|r| blob_id(r.map_err(sql)?))
                 .collect::<Result<Vec<_>>>()?;
             for id in ids {
                 if !live.contains(&id) {

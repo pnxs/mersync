@@ -20,4 +20,5 @@ name = "mersync"
 path = "src/main.rs"
 
 [dev-dependencies]
+mersync-testkit.workspace = true
 tempfile.workspace = true

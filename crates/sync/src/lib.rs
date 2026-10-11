@@ -1,9 +1,10 @@
 pub mod gc;
 mod snapshot;
 pub mod tree;
-use mersync_core::{Id, Kind, MAX_DEPTH, Metadata, Object, Result, invalid};
+use mersync_core::{Id, Kind, MAX_DEPTH, Metadata, Object, OrInvalid, Result, invalid};
 use mersync_store::{
-    atomic_write, bounded_read, ensure_dir, lock, sync_dir, sync_filesystem, unique,
+    atomic_write, bounded_read, ensure_dir, lock, open_nofollow, remove_if_present, sync_dir,
+    sync_filesystem, unique, write_ref,
 };
 use mersync_transport::Source;
 pub use snapshot::{SyncResult, active_root, sync_snapshot};
@@ -11,14 +12,11 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 use tree::{Change, Directory, Operation};
 
-fn json_error(e: serde_json::Error) -> mersync_core::Error {
-    invalid(e.to_string())
-}
 fn apply_metadata(path: &Path, metadata: &Metadata, file: bool) -> Result<()> {
     fs::set_permissions(
         path,
@@ -112,10 +110,7 @@ fn check_file(source: &mut dyn Source, id: Id, path: &Path, content: bool) -> Re
     if !content {
         return Ok(());
     }
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(0x20000)
-        .open(path)?;
+    let mut f = open_nofollow(path)?;
     let mut h = mersync_core::file_hasher();
     let mut buf = [0u8; 65536];
     loop {
@@ -340,7 +335,7 @@ pub fn export_incremental(
     let installed = if state.join("output.json").exists() {
         let installed: PathBuf =
             serde_json::from_slice(&bounded_read(&state.join("output.json"), 65536)?)
-                .map_err(json_error)?;
+                .or_invalid()?;
         if active_root(&installed)? == Some(from) && !state.join("journal.json").exists() {
             if verify_tree(source, from, &installed).is_ok() {
                 Some(installed)
@@ -360,7 +355,7 @@ pub fn export_incremental(
         let mut w = BufWriter::new(File::create(&spool)?);
         let mut count = 0u64;
         tree::diff(source, from, to, |c| {
-            serde_json::to_writer(&mut w, &c).map_err(json_error)?;
+            serde_json::to_writer(&mut w, &c).or_invalid()?;
             w.write_all(b"\n")?;
             count += 1;
             Ok(())
@@ -370,7 +365,7 @@ pub fn export_incremental(
         let mut bytes = 0u64;
         let mut links = snapshot::MaterializedLinks::default();
         for line in BufReader::new(File::open(&spool)?).lines() {
-            let c: Change = serde_json::from_str(&line?).map_err(json_error)?;
+            let c: Change = serde_json::from_str(&line?).or_invalid()?;
             if c.operation != Operation::Delete {
                 let path = stage.join("files").join(&c.path);
                 match c.kind {
@@ -459,7 +454,7 @@ fn verify_package(
     let mut count = 0;
     let result = (|| {
         tree::diff(source, from, to, |c| {
-            serde_json::to_writer(&mut records, &c).map_err(json_error)?;
+            serde_json::to_writer(&mut records, &c).or_invalid()?;
             records.write_all(b"\n")?;
             count += 1;
             Ok(())
@@ -473,7 +468,7 @@ fn verify_package(
         let mut links = HardlinkCheck::default();
         for (i, line) in BufReader::new(File::open(&spool)?).lines().enumerate() {
             let line = line?;
-            let c: Change = serde_json::from_str(&line).map_err(json_error)?;
+            let c: Change = serde_json::from_str(&line).or_invalid()?;
             if i > 0 {
                 w.write_all(b",")?;
             }

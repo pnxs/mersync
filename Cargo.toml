@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/chunker", "crates/store", "crates/publisher", "crates/transport", "crates/sync", "crates/cli"]
+members = ["crates/core", "crates/chunker", "crates/store", "crates/publisher", "crates/transport", "crates/sync", "crates/cli", "crates/testkit"]
 resolver = "2"
 
 [workspace.package]
@@ -25,3 +25,4 @@ mersync-store = { path = "crates/store" }
 mersync-publisher = { path = "crates/publisher" }
 mersync-transport = { path = "crates/transport" }
 mersync-sync = { path = "crates/sync" }
+mersync-testkit = { path = "crates/testkit" }

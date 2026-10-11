@@ -119,15 +119,7 @@ impl Drop for Server {
     }
 }
 fn data(n: usize) -> Vec<u8> {
-    let mut s = 81u64;
-    (0..n)
-        .map(|_| {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s as u8
-        })
-        .collect()
+    mersync_testkit::pseudo_random(81, n)
 }
 /// Request path of the pack holding `id`.
 fn pack_request(repo: &Store, id: Id) -> String {
@@ -236,7 +228,7 @@ fn missing_and_corrupt_objects_fail_without_activation() {
     let Object::ChunkListNode { leaves, .. } = repo.object(chunks).unwrap() else {
         panic!()
     };
-    let (path, offset, old) = corrupt_pack_byte(&repo, leaves[0].id);
+    let original = mersync_testkit::overwrite(&repo, leaves[0].id, b"X");
     let out = t.path().join("out");
     assert!(sync_snapshot(&mut http, root, &state, &out).is_err());
     assert_eq!(active_root(&out).unwrap(), None);
@@ -249,9 +241,7 @@ fn missing_and_corrupt_objects_fail_without_activation() {
     assert!(!http.cache.contains(leaves[0].id).unwrap());
     assert_eq!(http.cache.metadata_refs("pending").unwrap(), vec![root]);
     assert!(mersync_sync::gc::collect(&http.cache, false).is_err());
-    let mut bytes = fs::read(&path).unwrap();
-    bytes[offset as usize] = old;
-    fs::write(&path, bytes).unwrap();
+    mersync_testkit::overwrite(&repo, leaves[0].id, &original);
     sync_snapshot(&mut http, root, &state, &out).unwrap();
     assert!(http.cache.metadata_refs("pending").unwrap().is_empty());
     assert_eq!(fs::read(out.join("file")).unwrap(), b"original");
@@ -268,15 +258,6 @@ fn chunk_leaves(repo: &Store, file: Id) -> Vec<mersync_core::Chunk> {
         panic!()
     };
     leaves
-}
-fn corrupt_pack_byte(repo: &Store, id: Id) -> (std::path::PathBuf, u64, u8) {
-    let loc = repo.locate(id).unwrap().unwrap();
-    let path = repo.root.join(mersync_store::pack_url(loc.pack, "pack"));
-    let mut bytes = fs::read(&path).unwrap();
-    let old = bytes[loc.offset as usize];
-    bytes[loc.offset as usize] ^= 0xff;
-    fs::write(&path, bytes).unwrap();
-    (path, loc.offset, old)
 }
 #[test]
 fn coalesced_ranges_prefetch_and_relocation_after_server_gc() {

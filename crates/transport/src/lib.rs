@@ -1,7 +1,7 @@
-use mersync_core::{Id, MAX_CHUNK, MAX_METADATA, Object, Result, data_id, invalid};
+use mersync_core::{Id, MAX_CHUNK, MAX_METADATA, Object, OrInvalid, Result, data_id, invalid};
 use mersync_store::{
-    INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, Store, bounded_read, pack_url,
-    parse_index, parse_list, parse_ref,
+    INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, Store, bounded_read,
+    open_nofollow, pack_url, parse_index, parse_list, parse_ref,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -133,7 +133,7 @@ pub struct UrlSource {
 }
 impl UrlSource {
     pub fn new(url: &str, cache: Store, allow_http: bool) -> Result<Self> {
-        let mut base = reqwest::Url::parse(url).map_err(|e| invalid(e.to_string()))?;
+        let mut base = reqwest::Url::parse(url).or_invalid()?;
         if base.query().is_some()
             || base.fragment().is_some()
             || !base.username().is_empty()
@@ -182,7 +182,7 @@ impl UrlSource {
             .timeout(Duration::from_secs(60))
             .redirect(policy)
             .build()
-            .map_err(|e| invalid(e.to_string()))?;
+            .or_invalid()?;
         Ok(Self {
             backend: Backend::Http { base, client },
             refreshes: 0,
@@ -219,12 +219,7 @@ impl UrlSource {
                     r => r?,
                 },
                 Some((offset, length)) => {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    let file = match std::fs::OpenOptions::new()
-                        .read(true)
-                        .custom_flags(0x20000)
-                        .open(&path)
-                    {
+                    let file = match open_nofollow(&path) {
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                         f => f?,
                     };
@@ -242,7 +237,7 @@ impl UrlSource {
         let Backend::Http { base, client } = &self.backend else {
             unreachable!()
         };
-        let url = base.join(path).map_err(|e| invalid(e.to_string()))?;
+        let url = base.join(path).or_invalid()?;
         let limit = range.map_or(limit as u64, |(_, n)| n);
         let mut last = String::new();
         for attempt in 0..4u64 {
@@ -556,16 +551,7 @@ impl Source for UrlSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Overwrite the start of a stored object in place, simulating store corruption.
-    fn overwrite(store: &Store, id: Id, bytes: &[u8]) {
-        let loc = store.locate(id).unwrap().unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(store.root.join(pack_url(loc.pack, "pack")))
-            .unwrap()
-            .write_all_at(bytes, loc.offset)
-            .unwrap();
-    }
+    use mersync_testkit::overwrite;
 
     #[test]
     fn file_source_caches_and_verifies_objects_without_modifying_source() {

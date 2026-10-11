@@ -58,18 +58,50 @@ pub fn ensure_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-pub fn lock(path: &Path) -> Result<File> {
-    ensure_dir(path)?;
+/// Open a file for reading without following a final symlink.
+pub fn open_nofollow(path: impl AsRef<Path>) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+/// Remove a file; returns whether it existed.
+pub fn remove_if_present(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+/// Atomically write a ref file: a lowercase hash and a newline.
+pub fn write_ref(path: &Path, id: Id) -> Result<()> {
+    atomic_write(path, format!("{id}\n").as_bytes())
+}
+/// Create `path` if needed and lock it exclusively without blocking.
+pub fn lock_file(path: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .custom_flags(0x20000)
-        .open(path.join("lock"))?;
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
     f.try_lock()
         .map_err(|e| invalid(format!("lock busy: {}: {e}", path.display())))?;
     Ok(f)
+}
+/// Lock the `lock` file inside directory `path`.
+pub fn lock(path: &Path) -> Result<File> {
+    ensure_dir(path)?;
+    lock_file(&path.join("lock"))
+}
+fn sql(e: rusqlite::Error) -> mersync_core::Error {
+    invalid(format!("database: {e}"))
+}
+fn blob_id(b: Vec<u8>) -> Result<Id> {
+    Ok(Id(b
+        .try_into()
+        .map_err(|_| invalid("invalid database ID"))?))
 }
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| invalid("missing parent"))?;
@@ -87,10 +119,7 @@ pub fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>> {
         return Err(invalid("object is not a regular file"));
     }
     let mut b = Vec::new();
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(0x20000)
-        .open(path)?
+    open_nofollow(path)?
         .take(limit as u64 + 1)
         .read_to_end(&mut b)?;
     if b.len() > limit {
@@ -232,21 +261,17 @@ impl Store {
         if self.db.is_some() {
             return self.db_ref("pending", id, true);
         }
-        atomic_write(
-            &self.root.join("private/pending").join(id.to_string()),
-            format!("{id}\n").as_bytes(),
-        )
+        write_ref(&self.root.join("private/pending").join(id.to_string()), id)
     }
     pub fn clear_pending(&self, id: Id) -> Result<()> {
         if self.db.is_some() {
             return self.db_ref("pending", id, false);
         }
         let path = self.root.join("private/pending").join(id.to_string());
-        match fs::remove_file(&path) {
-            Ok(()) => sync_dir(path.parent().unwrap()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
+        if remove_if_present(&path)? {
+            sync_dir(path.parent().unwrap())?;
         }
+        Ok(())
     }
     /// Protect a root from GC. A store retains content; a metadata cache only metadata.
     pub fn retain(&self, id: Id) -> Result<()> {
@@ -254,14 +279,11 @@ impl Store {
         if self.db.is_some() {
             return self.db_ref("retained", id, true);
         }
-        atomic_write(
-            &self.root.join("private/retained").join(id.to_string()),
-            format!("{id}\n").as_bytes(),
-        )
+        write_ref(&self.root.join("private/retained").join(id.to_string()), id)
     }
     pub fn publish_ref(&self, id: Id) -> Result<()> {
         self.retain(id)?;
-        atomic_write(&self.refs().join("latest"), format!("{id}\n").as_bytes())
+        write_ref(&self.refs().join("latest"), id)
     }
     /// Roots protected by `retain` on a store.
     pub fn retained(&self) -> Result<Vec<Id>> {

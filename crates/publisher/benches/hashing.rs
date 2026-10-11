@@ -162,15 +162,7 @@ fn run() -> Result<()> {
         json!({"configuration":{"mib":mib,"iterations":iterations,"small_files":files,
         "params":Params::default(),"profile":"release","os":env::consts::OS,"arch":env::consts::ARCH}})
     );
-    let mut state = 0x123456789abcdefu64;
-    let data: Vec<u8> = (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect();
+    let data = mersync_testkit::pseudo_random(0x123456789abcdef, len);
     let mut chunks = 0usize;
     let mut min = usize::MAX;
     let mut max = 0;

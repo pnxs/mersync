@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use mersync_core::{Id, Params, Result, invalid};
+use mersync_core::{Id, OrInvalid, Params, Result, invalid};
 use mersync_store::{Store, Verify, atomic_write, bounded_read, ensure_dir, lock};
 use mersync_transport::{Source, UrlSource};
 use std::{
@@ -121,13 +121,12 @@ fn print(value: serde_json::Value, json: bool) -> Result<()> {
     } else {
         serde_json::to_writer_pretty(&mut out, &value)
     }
-    .map_err(|e| invalid(e.to_string()))?;
+    .or_invalid()?;
     writeln!(out)?;
     Ok(())
 }
 fn configured_output(state: &std::path::Path) -> Result<PathBuf> {
-    serde_json::from_slice(&bounded_read(&state.join("output.json"), 65536)?)
-        .map_err(|e| invalid(e.to_string()))
+    serde_json::from_slice(&bounded_read(&state.join("output.json"), 65536)?).or_invalid()
 }
 fn find_state(state: Option<PathBuf>, output: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(state) = state {
@@ -162,10 +161,7 @@ fn run(cli: Cli) -> Result<()> {
                     return Err(invalid("state belongs to another output"));
                 }
             } else {
-                atomic_write(
-                    &config,
-                    &serde_json::to_vec(&output).map_err(|e| invalid(e.to_string()))?,
-                )?;
+                atomic_write(&config, &serde_json::to_vec(&output).or_invalid()?)?;
             }
             Store::metadata(&state)?;
             print(serde_json::json!({"output": output, "state": state}), json)
@@ -257,7 +253,7 @@ fn run(cli: Cli) -> Result<()> {
                     &changes.unwrap(),
                 )?),
             }
-            .map_err(|e| invalid(e.to_string()))?;
+            .or_invalid()?;
             mersync_sync::gc::collect_metadata_locked(&source.cache)?;
             print(
                 serde_json::json!({"result":result,"http":source.metrics,"seconds":started.elapsed().as_secs_f64()}),
@@ -280,7 +276,7 @@ fn run(cli: Cli) -> Result<()> {
                     write!(out, ",")?;
                 }
                 first = false;
-                serde_json::to_writer(&mut out, &c).map_err(|e| invalid(e.to_string()))
+                serde_json::to_writer(&mut out, &c).or_invalid()
             })?;
             writeln!(out, "]}}")?;
             Ok(())
@@ -321,8 +317,7 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let store = Store::new(store)?;
             print(
-                serde_json::to_value(mersync_sync::gc::collect(&store, !apply)?)
-                    .map_err(|e| invalid(e.to_string()))?,
+                serde_json::to_value(mersync_sync::gc::collect(&store, !apply)?).or_invalid()?,
                 json,
             )
         }
@@ -330,7 +325,7 @@ fn run(cli: Cli) -> Result<()> {
             let store = Store::new(store)?;
             let _guard = store.writer_lock()?;
             print(
-                serde_json::to_value(store.object(hash)?).map_err(|e| invalid(e.to_string()))?,
+                serde_json::to_value(store.object(hash)?).or_invalid()?,
                 json,
             )
         }

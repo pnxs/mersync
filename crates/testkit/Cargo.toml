@@ -1,0 +1,12 @@
+[package]
+name = "mersync-testkit"
+description = "Shared helpers for mersync tests and benchmarks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+mersync-core.workspace = true
+mersync-store.workspace = true
