@@ -278,7 +278,7 @@ fn incremental_files_deletions_empty_dirs_and_kind_changes() {
     assert_eq!(fs::read(delta.join("files/stable")).unwrap(), b"now-file");
     assert!(delta.join("files/empty").is_dir());
     assert!(!delta.join("files/gone").exists());
-    assert!(!state.join("output.json").exists());
+    assert!(!state.join(mersync_sync::CONFIG).exists());
     let json: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
     let deleted: BTreeSet<_> = json["changes"]
         .as_array()

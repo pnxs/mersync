@@ -13,13 +13,19 @@ cargo test --workspace
 
 The binary is `target/release/mersync`. Tests open a localhost HTTP listener, so restricted sandboxes need permission for that test command.
 
+Commands print readable text. Add `--json` to any command for one machine-readable JSON object (the change list for `diff`), and `-C DIR` to run as if started in `DIR`.
+
 ## Publish and serve
 
-```sh
-mersync publish --source ./dataset --store ./repo --json
+```console
+$ mersync publish ./dataset ./repo
+Published snapshot 94e7162f467b3eba6cd13726c7b0b84ab18caf2ec6bcf68f7bd777d1bb127d17
+  from  /home/me/dataset
+  into  /home/me/repo
+  time  0.16 s
 ```
 
-The output includes the snapshot root. Files must stay unchanged during scanning; use a filesystem snapshot or quiesce writers. Source and store must not overlap. Symlinks, special files and non-UTF-8 names are rejected. Executable bits and empty directories are preserved; add `--timestamps` to preserve mtime. Chunk parameters can be set with `--min-chunk`, `--max-chunk`, and `--mask-bits`.
+The printed hash is the snapshot root. Files must stay unchanged during scanning; use a filesystem snapshot or quiesce writers. Source and store must not overlap. Symlinks, special files and non-UTF-8 names are rejected. Executable bits and empty directories are preserved; add `--timestamps` to preserve mtime. Chunk parameters can be set with `--min-chunk`, `--max-chunk`, and `--mask-bits`.
 
 The store keeps objects in immutable packs that clients fetch with HTTP Range requests, so publishing needs a few fsyncs per run and clients need few requests. Before reusing an object that already exists in the store, `publish` reads it back and compares it (`--verify-existing full`, the default). `--verify-existing fast` only compares the stored length. It is faster for republishing but cannot detect same-length corruption in the store.
 
@@ -31,20 +37,32 @@ Expose `repo/v2/` with nginx, Apache, or another static server that supports byt
 
 ## Complete snapshots
 
-```sh
-mersync init ./installed
-cd ./installed
-mersync sync --url https://example.org/feed --target <trusted-root> \
-  --json
-mersync status
-mersync verify
+```console
+$ mersync clone https://example.org/feed ./installed
+Installed 94e7162f467b3eba6cd13726c7b0b84ab18caf2ec6bcf68f7bd777d1bb127d17 into /home/me/installed
+  changes   2 files, 2.9 MiB written
+  transfer  2.9 MiB downloaded in 6 requests
+  time      0.31 s
+$ cd installed
+$ mersync sync
+Updated /home/me/installed to ff882d417202d641b38c9832bae880866a957f81bafd5c0e6d336f7a09f09745
+  from      94e7162f467b3eba6cd13726c7b0b84ab18caf2ec6bcf68f7bd777d1bb127d17
+  changes   1 file, 5 B written
+  transfer  922 B downloaded in 4 requests
+  time      0.07 s
+$ mersync status
+Directory  /home/me/installed
+Store      https://example.org/feed
+Snapshot   ff882d417202d641b38c9832bae880866a957f81bafd5c0e6d336f7a09f09745
+$ mersync verify
+/home/me/installed matches snapshot ff882d417202d641b38c9832bae880866a957f81bafd5c0e6d336f7a09f09745
 ```
 
-`mersync init [directory]` creates `.mersync/` in the specified directory (the current directory by default). Repeating initialization preserves existing state. Like Git's `.git` discovery, `sync`, `status`, and `verify` search the current directory and then its parents for the nearest `.mersync/`. If none exists, they ask you to initialize a directory. From a subdirectory, `sync` still targets the initialized root.
+`mersync clone URL [DIR]` creates the directory (the current directory by default), records the store in `.mersync/config.json` and installs the latest snapshot. Inside the directory, or any subdirectory, `mersync sync` brings it up to date; like Git's `.git` discovery, `sync`, `status`, `verify` and `export` use the nearest directory containing `.mersync/`. `sync --target HASH` installs a specific snapshot, which also rolls back. `mersync init [DIR] --url URL` prepares a directory without syncing, or changes the store an existing directory follows.
 
 Consumers read files directly in `installed/`. The output matches the published tree, with `.mersync/` as its only additional entry. `.mersync` is reserved at the snapshot root; a snapshot containing that entry is rejected. Keep the installed tree unchanged while syncing. Repeating a completed target verifies local files and skips content transfer; `verify` detects missing, modified and unexpected files.
 
-`.mersync/` contains `metadata.db` (a SQLite database of verified Merkle metadata, cached pack index entries and retention/recovery markers), `root` (the installed snapshot hash), `output.json` (the absolute output directory), `lock`, `metadata.lock`, and a temporary `journal.json` for interrupted syncs. SQLite keeps `metadata.db-wal`/`-shm` files next to it while open.
+`.mersync/` contains `metadata.db` (a SQLite database of verified Merkle metadata, cached pack index entries and retention/recovery markers), `root` (the installed snapshot hash), `config.json` (the store URL and the directory relative to `.mersync/`, so a directory can be moved), `lock`, `metadata.lock`, and a temporary `journal.json` for interrupted syncs. SQLite keeps `metadata.db-wal`/`-shm` files next to it while open.
 
 Sync favours speed over per-file durability. Staged and installed files are not fsynced individually; one filesystem flush happens before installation starts and one before the root marker is written. A sync after a completed sync checks the installed tree by layout, size and metadata only. After an interrupted sync, the installed files are verified by content. If either check fails, the next sync heals the tree: every file is rebuilt, reusing chunks of the installed copy that still verify and downloading the rest. Same-size corruption of an unchanged file is only detected by `mersync verify`, or after an interrupted sync. There is no persistent content-chunk cache and no retained payload generations. Unchanged files use temporary hardlinks while preparing an update; chunks of a changed file are reused directly from its verified installed predecessor. Missing chunks are fetched, verified, and streamed into the new file without being stored separately.
 
@@ -54,19 +72,16 @@ Staging and backup directories exist under `.mersync/` only during an update. Ch
 
 Rollback to an older root reconstructs it from installed files and the retained source snapshot; no local historical payload copy is kept.
 
-`sync --output PATH` can initialize and synchronize an explicit output directly; `status --output PATH` and `verify --output PATH` select its `.mersync/` without discovery. Existing installations can continue to use `--state PATH` on all three commands as an explicit override for cache and journal placement; output locks and transaction directories still live in the output's `.mersync/`.
+Download or preparation failures leave installed files unchanged. An unfinished snapshot download prevents cache GC until it is resumed. A directory that already contains files other than `.mersync/` is rejected rather than taken over.
 
-A state directory belongs to one snapshot output. It may be the output's `.mersync/` or a separate directory; other overlaps are rejected. Cache, state, and output writers are locked. Download or preparation failures leave installed files unchanged. An unfinished snapshot download prevents cache GC until it is resumed. An uninitialized output containing unmanaged files is rejected.
-
-`--target latest` resolves and pins the ref once. Network sources require HTTPS by default. For a local HTTP server, explicitly pass `--allow-http`. In production, obtain the target root through a trusted channel and pass it explicitly: object hashes establish integrity, and `latest` is not a signed release announcement. Signature envelopes are not yet implemented.
+The latest snapshot is resolved and pinned once per sync. Network sources require HTTPS by default. For a local HTTP server, explicitly pass `--allow-http`. In production, obtain the target root through a trusted channel and pass it explicitly: object hashes establish integrity, and `latest` is not a signed release announcement. Signature envelopes are not yet implemented.
 
 For local tests, `file://` URLs read a published store directly without an HTTP server:
 
 ```sh
-mersync publish --source ./dataset --store ./repo
-mersync init ./installed
-mersync sync --url "file://$(pwd)/repo" --target latest --output ./installed
-mersync verify --output ./installed
+mersync publish ./dataset ./repo
+mersync clone "file://$(pwd)/repo" ./installed
+mersync -C ./installed verify
 ```
 
 The URL points to the store root containing `v2/`, uses an absolute local path, and percent-encodes special characters (for example, `%20` for a space). No `--allow-http` is needed. Local sync supports both snapshots and incremental packages, verifies object hashes, and caches metadata in `.mersync/metadata.db`. Retention and recovery markers are written to the destination database; the source store is only read. The JSON `http` metrics field also reports local reads, with `requests` remaining zero.
@@ -74,9 +89,8 @@ The URL points to the store root containing `v2/`, uses an absolute local path, 
 ## Incremental import packages
 
 ```sh
-mersync sync --mode incremental --url https://example.org/feed \
-  --from <baseline-root> --target <target-root> --state ./import-state \
-  --output ./package --changes ./package/changes.json --json
+cd ./installed        # or a directory prepared with `mersync init DIR --url URL`
+mersync export --from <baseline-root> --target <target-root> ../package
 ```
 
 The new package contains:
@@ -91,22 +105,25 @@ package/
 
 File ADD/UPDATE records optionally include `hardlink`, the target group's root-relative anchor; absence means an independent file. A topology-only change produces an UPDATE even when `old` and `new` file object hashes are equal. Changed payloads belonging to the same group share an inode within `files/`. The anchor may be unchanged and therefore absent from the package: consumers restoring a tree must use the report to link to that installed anchor, while database importers can process the payloads as ordinary records. Package retries also verify relationships between included payloads.
 
-Unchanged files have no payload. Deleted paths are listed, without deleting consumer files or database records. Directory additions preserve empty directories. The whole package is published after its files/report are verified. The report must be inside the package and outside `files/`. Retry with the same roots verifies an existing package; conflicting roots or modified payloads fail.
+Unchanged files have no payload. Deleted paths are listed, without deleting consumer files or database records. Directory additions preserve empty directories. The whole package is published after its files/report are verified. Retry with the same roots verifies an existing package; conflicting roots or modified payloads fail.
 
-The baseline's metadata must be available locally or on the retained server snapshot. Importer caches can be partial; keep the server snapshot until clients have fetched any required comparison nodes. Database import and checkpoint commits belong to the caller. Downloading does not advance a confirmed import checkpoint. After import, payloads may be removed while retaining comparison metadata. When the state has a verified installed snapshot matching the baseline, exports reuse its file chunks; otherwise changed payloads are fetched from the source. Exports do not persist a separate content cache.
+The baseline's metadata must be available locally or on the retained server snapshot. Importer caches can be partial; keep the server snapshot until clients have fetched any required comparison nodes. Database import and checkpoint commits belong to the caller. Downloading does not advance a confirmed import checkpoint. After import, payloads may be removed while retaining comparison metadata. When the directory has the baseline installed and it verifies, exports reuse its file chunks; otherwise changed payloads are fetched from the source. Exports do not persist a separate content cache.
 
 ## Inspect, diff and garbage collection
 
-```sh
-mersync inspect --store ./repo <metadata-object-hash>
-mersync diff --store ./repo <old-root> <new-root>
-mersync gc --store ./repo --dry-run
-mersync gc --store ./repo --apply
-mersync gc --store ./import-state --apply
-mersync gc --store ./installed/.mersync --apply
+```console
+$ mersync diff ./repo <old-root> <new-root>
++ added-file
+~ changed-file
+- removed-dir/
+3 changes
+$ mersync inspect ./repo <metadata-object-hash>
+$ mersync gc ./repo
+Would remove 12 objects (3.4 MiB); run again with --apply to delete them.
+$ mersync gc ./repo --apply
 ```
 
-`inspect` verifies and prints metadata as JSON; chunk bytes are not metadata objects. `diff` emits the same change-report schema without reading content. `gc` defaults to dry-run and locks against concurrent publication/downloads. It retains published snapshot roots (`private/retained/`) and client comparison roots (inside `metadata.db`); comparison roots preserve metadata without pinning content. Successful CLI syncs automatically remove orphan cache objects, keeping comparison roots in the metadata database. Published source snapshots and comparison metadata have no automatic retention expiry.
+`inspect` verifies and describes a metadata object; chunk bytes are not metadata objects. `diff` lists changes without reading content (`+` added, `~` updated, `-` deleted, `/` marks directories); with `--json` it emits the change-report schema. `gc` only reports unless `--apply` is given, and locks against concurrent publication/downloads. It retains published snapshot roots (`private/retained/`) and client comparison roots (inside `metadata.db`); comparison roots preserve metadata without pinning content. Successful CLI syncs automatically remove orphan cache objects, keeping comparison roots in the metadata database. Published source snapshots and comparison metadata have no automatic retention expiry.
 
 ## Current limits
 

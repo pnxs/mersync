@@ -115,12 +115,12 @@ Inputs: source URL, target root hash or `latest`, local active root, local cache
 
 ### Incremental export for database importers
 
-Support `sync --mode incremental --from HASH --target HASH_OR_LATEST --changes PATH`. The default `--mode snapshot` uses the full-tree activation algorithm above. Incremental mode produces a change package relative to the explicit baseline; it does not activate a filesystem generation.
+Support `export --from HASH [--target HASH_OR_LATEST] PACKAGE`. It produces a change package relative to the explicit baseline; it does not change the installed tree.
 
 - Resolve and pin the target once, then compare baseline and target through their directory Merkle nodes. Baseline metadata must be available locally or from the retained server snapshot; a root hash alone is insufficient. Fail clearly if required baseline metadata is unavailable. Old content chunks are not needed to calculate the changes.
 - Download only missing chunks required for ADD/UPDATE files and verify each reconstructed file against its target digest and size. Preserve relative paths in the package. Unchanged files are absent. Metadata-only file updates are reported explicitly; reuse verified local content where available, otherwise fetch the chunks needed to reconstruct the updated file.
 - Write a JSON change report with `version`, `from`, `to`, and `changes`, using the records defined in section 5. Report version 1; target file records optionally include the root-relative `hardlink` anchor, with absence meaning independent. Topology-only changes must emit UPDATE even when File IDs are unchanged. Hardlink related payloads inside the package; retain references to unchanged anchors in the report without adding their payloads. DELETE records list removed files and directories; they have no payload and do not delete anything from the consumer's filesystem or database. Directory records describe empty directories and metadata changes as well as additions/deletions. A directory hash changing solely because its descendants changed does not itself emit a directory UPDATE; emit that record only when the directory metadata changes.
-- Stage the payload directory and report together in one fresh package directory, and publish that directory only after all payloads and the report are complete and verified. The `--output` path names this new directory; `--changes` must name a report inside it, outside its reserved `files/` payload subtree. Do not merge with a previous package. Payload paths are relative to `files/`. Recovery must not expose an incomplete package as successful.
+- Stage the payload directory and report together in one fresh package directory, and publish that directory only after all payloads and the report are complete and verified. `PACKAGE` names this new directory; its report is `PACKAGE/changes.json`, outside the reserved `files/` payload subtree. Do not merge with a previous package. Payload paths are relative to `files/`. Recovery must not expose an incomplete package as successful.
 - Downloading a package does not advance the confirmed application/import checkpoint. Retain the baseline/target comparison metadata independently of payloads so the consumer may delete imported files without losing the ability to calculate later diffs. Define importer metadata roots separately from content-cache roots for GC; incremental mode must permit payload/chunk eviction after successful consumption.
 
 Application-level DB commit and snapshot checkpoint MUST be coordinated in one transaction if stored in the same database; do not claim filesystem rename and DB commit are a single ACID transaction. The database import itself belongs to the caller.
@@ -142,33 +142,32 @@ Application-level DB commit and snapshot checkpoint MUST be coordinated in one t
 - Build file chunk trees and directory DAG bottom-up.
 - Publish all objects first, then publish Snapshot object, and only then atomically update `latest` ref.
 - Do not publish inconsistent snapshots: detect file changes during reads (stat before/after plus digest); recommend a filesystem snapshot for actively written trees.
-- Support `publish --source PATH --store PATH` and `diff --store PATH ROOT_A ROOT_B`. Serve the published store with nginx or another static HTTP server configured separately; mersync does not provide a `serve` command.
+- Support `publish SOURCE STORE` and `diff STORE ROOT_A ROOT_B`. Serve the published store with nginx or another static HTTP server configured separately; mersync does not provide a `serve` command.
 
 ## 12. CLI
 
 Examples:
 ```
-mersync publish --source ./dataset --store ./repo
-mersync init /srv/dataset
+mersync publish ./dataset ./repo
+mersync clone https://example.invalid /srv/dataset
 cd /srv/dataset
-mersync sync --url https://example.invalid --target latest
-mersync sync --url file:///absolute/path/to/repo --target latest
+mersync sync
+mersync sync --target <hash>
 mersync status
 mersync verify
-mersync sync --url https://example.invalid --target latest --state /var/lib/mersync --output /srv/dataset
-mersync sync --url https://example.invalid --target <hash> --state /var/lib/mersync --output /srv/dataset
-mersync sync --mode incremental --url https://example.invalid --from <baseline-hash> --target latest --state /var/lib/mersync --output ./import-package --changes ./import-package/changes.json
-mersync status --state /var/lib/mersync
-mersync verify --state /var/lib/mersync
-mersync diff --store ./repo <root-a> <root-b>
-mersync gc --store ./repo --dry-run
+mersync export --from <baseline-hash> ../import-package
+mersync init /srv/other --url file:///absolute/path/to/repo
+mersync -C /srv/other sync
+mersync diff ./repo <root-a> <root-b>
+mersync gc ./repo
+mersync gc ./repo --apply
 ```
 
 The sync examples assume `./repo` is exposed at `https://example.invalid/` by a static HTTP server. Provide a sample nginx configuration in the deployment documentation, including cache rules for objects and refs and restrictions on non-public files.
 
-`init [directory]` creates `.mersync` in the specified directory, defaulting to the current directory. Snapshot `sync`, `status`, and `verify` discover the nearest `.mersync` by walking from the current directory to the filesystem root. The initialized output directory is recorded in `.mersync/output.json`; cache and recovery data remain in `.mersync`. `--state` remains an explicit override for separate state directories. Snapshot `sync --output PATH` defaults to `PATH/.mersync`; `status` and `verify` also accept `--output PATH`. Incremental exports require `--output` and use the discovered state or an explicit `--state`; the package and its state must not overlap.
+`clone URL [DIR]` creates the directory (default: current directory), records the store and installs the latest snapshot. `init [DIR] [--url URL]` prepares a directory without syncing, or changes its store. `sync`, `export`, `status`, and `verify` discover the nearest directory containing `.mersync` by walking from the current directory (or `-C DIR`) to the filesystem root. `.mersync/config.json` records the directory relative to `.mersync` (so the directory can be moved with its state), its store URL and whether plain HTTP is allowed; cache and recovery data also live in `.mersync`. A package must not overlap the directory's state.
 
-Emit structured progress and machine-readable JSON output (`--json`) for appliance integration.
+Print concise human-readable text by default; `--json` prints machine-readable JSON for appliance integration.
 
 ## 13. Performance and observability
 

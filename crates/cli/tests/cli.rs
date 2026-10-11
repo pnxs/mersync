@@ -1,83 +1,121 @@
-use std::{fs, process::Command};
-fn run(args: &[&str]) -> serde_json::Value {
+use std::{fs, path::Path, process::Command};
+
+/// Run mersync in `cwd`; returns stdout, panicking with stderr on failure.
+fn mersync(cwd: &Path, args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_mersync"))
-        .arg("--json")
+        .current_dir(cwd)
         .args(args)
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "{}",
+        "mersync {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    serde_json::from_slice(&out.stdout).unwrap()
+    String::from_utf8(out.stdout).unwrap()
 }
-#[test]
-fn publish_diff_inspect_gc_and_help() {
-    let t = tempfile::tempdir().unwrap();
-    let src = t.path().join("source");
-    let store = t.path().join("repo");
-    fs::create_dir(&src).unwrap();
-    fs::write(src.join("file"), b"a").unwrap();
-    let src = src.to_str().unwrap();
-    let store = store.to_str().unwrap();
-    let a = run(&["publish", "--source", src, "--store", store]);
-    fs::write(std::path::Path::new(src).join("file"), b"b").unwrap();
-    let b = run(&["publish", "--source", src, "--store", store]);
-    let a = a["root"].as_str().unwrap();
-    let b = b["root"].as_str().unwrap();
-    let diff = run(&["diff", "--store", store, a, b]);
-    assert_eq!(diff["changes"][0]["operation"], "UPDATE");
-    assert_eq!(run(&["inspect", "--store", store, b])["type"], "snapshot");
-    assert_eq!(run(&["gc", "--store", store, "--dry-run"])["dry_run"], true);
-    let help = Command::new(env!("CARGO_BIN_EXE_mersync"))
-        .arg("--help")
+/// Run mersync with `--json` and parse its output.
+fn json(cwd: &Path, args: &[&str]) -> serde_json::Value {
+    let out = mersync(cwd, &[&["--json"], args].concat());
+    serde_json::from_str(&out).unwrap()
+}
+/// Run mersync expecting failure; returns stderr.
+fn fails(cwd: &Path, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_mersync"))
+        .current_dir(cwd)
+        .args(args)
         .output()
         .unwrap();
-    assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("inspect"));
+    assert!(
+        !out.status.success(),
+        "mersync {args:?} unexpectedly succeeded"
+    );
+    String::from_utf8(out.stderr).unwrap()
+}
+fn file_url(store: &Path) -> String {
+    format!("file://{}", store.to_str().unwrap().replace(' ', "%20"))
 }
 
 #[test]
-fn file_url_preserves_hardlinks_without_linking_identical_independent_files() {
+fn publish_diff_inspect_gc_and_help_print_text() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    fs::create_dir(cwd.join("source")).unwrap();
+    fs::write(cwd.join("source/file"), b"a").unwrap();
+    let published = mersync(cwd, &["publish", "source", "repo"]);
+    assert!(published.starts_with("Published snapshot "), "{published}");
+    let a = json(cwd, &["publish", "source", "repo"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(cwd.join("source/file"), b"b").unwrap();
+    let b = json(cwd, &["publish", "source", "repo"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        mersync(cwd, &["diff", "repo", &a, &b]),
+        "~ file\n1 change\n"
+    );
+    let diff = json(cwd, &["diff", "repo", &a, &b]);
+    assert_eq!(diff["changes"][0]["operation"], "UPDATE");
+    assert!(mersync(cwd, &["inspect", "repo", &b]).starts_with("Snapshot\n  root"));
+    assert_eq!(json(cwd, &["inspect", "repo", &b])["type"], "snapshot");
+    // Every publication is retained; releasing A makes its old file collectable.
+    fs::remove_file(cwd.join("repo/private/retained").join(&a)).unwrap();
+    assert!(mersync(cwd, &["gc", "repo"]).contains("--apply"));
+    assert_eq!(json(cwd, &["gc", "repo"])["dry_run"], true);
+    assert!(mersync(cwd, &["gc", "repo", "--apply"]).starts_with("Removed "));
+    assert_eq!(mersync(cwd, &["gc", "repo"]), "Nothing to remove.\n");
+    let help = mersync(cwd, &["--help"]);
+    for command in ["clone", "sync", "export", "publish", "inspect"] {
+        assert!(help.contains(command), "{help}");
+    }
+}
+
+#[test]
+fn clone_preserves_hardlinks_without_linking_identical_independent_files() {
     use std::os::unix::fs::MetadataExt;
     let t = tempfile::tempdir().unwrap();
-    let src = t.path().join("source");
-    let repo = t.path().join("repo");
-    let output = t.path().join("output");
+    let (cwd, src) = (t.path(), t.path().join("source"));
     fs::create_dir_all(src.join("nested")).unwrap();
     fs::write(src.join("original"), vec![7; 1024 * 1024]).unwrap();
     fs::hard_link(src.join("original"), src.join("nested/alias")).unwrap();
     fs::copy(src.join("original"), src.join("independent")).unwrap();
-    let published = run(&[
-        "publish",
-        "--source",
-        src.to_str().unwrap(),
-        "--store",
-        repo.to_str().unwrap(),
-    ]);
-    let root = published["root"].as_str().unwrap();
-    let inspected = run(&["inspect", "--store", repo.to_str().unwrap(), root]);
-    assert_eq!(inspected["hardlinks"], true);
-    let url = format!("file://{}", repo.to_str().unwrap());
-    let result = run(&["sync", "--url", &url, "--output", output.to_str().unwrap()]);
-    assert_eq!(result["result"]["bytes_written"], 2 * 1024 * 1024);
+    let root = json(cwd, &["publish", "source", "repo"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(json(cwd, &["inspect", "repo", &root])["hardlinks"], true);
+    let cloned = json(cwd, &["clone", &file_url(&cwd.join("repo")), "output"]);
+    assert_eq!(cloned["result"]["bytes_written"], 2 * 1024 * 1024);
+    let output = cwd.join("output");
     let original = fs::metadata(output.join("original")).unwrap();
     let alias = fs::metadata(output.join("nested/alias")).unwrap();
     let independent = fs::metadata(output.join("independent")).unwrap();
     assert_eq!(original.ino(), alias.ino());
     assert_ne!(original.ino(), independent.ino());
     assert_eq!(original.nlink(), 2);
-    run(&["verify", "--output", output.to_str().unwrap()]);
+    let verified = mersync(cwd, &["-C", "output", "verify"]);
+    assert_eq!(
+        verified,
+        format!(
+            "{} matches snapshot {root}\n",
+            output.canonicalize().unwrap().display()
+        )
+    );
 }
 
 #[test]
-fn file_url_sync_update_rollback_and_incremental_export() {
+fn clone_then_sync_update_rollback_and_export() {
     use std::os::unix::fs::MetadataExt;
     let t = tempfile::tempdir().unwrap();
-    let src = t.path().join("source");
-    let repo = t.path().join("repo with spaces");
-    let output = t.path().join("installed");
+    let cwd = t.path();
+    let (src, repo, output) = (
+        cwd.join("source"),
+        cwd.join("repo with spaces"),
+        cwd.join("installed"),
+    );
     fs::create_dir(&src).unwrap();
     fs::write(src.join("hello"), b"old").unwrap();
     fs::write(src.join("removed"), b"removed").unwrap();
@@ -85,40 +123,26 @@ fn file_url_sync_update_rollback_and_incremental_export() {
     let mut big = mersync_testkit::pseudo_random(123, 2 * 1024 * 1024);
     fs::write(src.join("big"), &big).unwrap();
     let publish = || {
-        run(&[
-            "publish",
-            "--source",
-            src.to_str().unwrap(),
-            "--store",
-            repo.to_str().unwrap(),
-        ])
+        json(cwd, &["publish", "source", "repo with spaces"])["root"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     };
-    let first = publish();
-    let from = first["root"].as_str().unwrap();
-    run(&["init", output.to_str().unwrap()]);
-    let url = format!("file://{}", repo.to_str().unwrap().replace(' ', "%20"));
-    let sync = |target: &str| {
-        run(&[
-            "sync",
-            "--url",
-            &url,
-            "--target",
-            target,
-            "--output",
-            output.to_str().unwrap(),
-        ])
-    };
-    let first_sync = sync("latest");
-    assert_eq!(first_sync["http"]["requests"], 0);
+    let from = publish();
+    let cloned = mersync(cwd, &["clone", &file_url(&repo), "installed"]);
+    assert!(cloned.starts_with("Installed "), "{cloned}");
+    assert!(cloned.contains(&output.canonicalize().unwrap().display().to_string()));
+    assert!(cloned.contains("read from the store"), "{cloned}");
     assert_eq!(fs::read(output.join("hello")).unwrap(), b"old");
+    assert!(fails(cwd, &["clone", &file_url(&repo), "installed"]).contains("already follows"));
     let stable_inode = fs::metadata(output.join("stable")).unwrap().ino();
     fs::write(src.join("hello"), b"new").unwrap();
     fs::remove_file(src.join("removed")).unwrap();
     big.insert(1024, 17);
     fs::write(src.join("big"), &big).unwrap();
-    let second = publish();
-    let to = second["root"].as_str().unwrap();
-    let update = sync("latest");
+    let to = publish();
+    // Later syncs run inside the directory without arguments.
+    let update = json(&output, &["sync"]);
     assert!(update["http"]["chunk_bytes"].as_u64().unwrap() < big.len() as u64 / 2);
     assert_eq!(fs::read(output.join("big")).unwrap(), big);
     assert_eq!(
@@ -127,19 +151,10 @@ fn file_url_sync_update_rollback_and_incremental_export() {
     );
     assert_eq!(fs::read(output.join("hello")).unwrap(), b"new");
     assert!(!output.join("removed").exists());
-    run(&["verify", "--output", output.to_str().unwrap()]);
-    assert_eq!(sync(to)["result"]["unchanged"], true);
-    sync(from);
+    mersync(&output, &["verify"]);
+    assert!(mersync(&output, &["sync", "--target", &to]).contains("is up to date"));
+    mersync(&output, &["sync", "--target", &from]);
     assert_eq!(fs::read(output.join("hello")).unwrap(), b"old");
-    let cache = mersync_store::Store::metadata(output.join(".mersync")).unwrap();
-    let mut metadata_bytes = 0u64;
-    for (id, bytes) in cache.metadata_objects().unwrap() {
-        cache.object(id).unwrap(); // Only metadata is persisted.
-        metadata_bytes += bytes;
-    }
-    assert!(!output.join(".mersync/cache").exists());
-    assert!(output.join(".mersync/metadata.db").is_file());
-    // The open connection above keeps SQLite's WAL companions next to the database.
     let state_names: std::collections::BTreeSet<_> = fs::read_dir(output.join(".mersync"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -148,51 +163,43 @@ fn file_url_sync_update_rollback_and_incremental_export() {
     assert_eq!(
         state_names,
         [
+            "config.json",
+            "lock",
             "metadata.db",
             "metadata.lock",
-            "root",
-            "output.json",
-            "lock"
+            "root"
         ]
         .into_iter()
         .map(str::to_owned)
         .collect()
     );
+    let cache = mersync_store::Store::metadata(output.join(".mersync")).unwrap();
+    let metadata_bytes: u64 = cache
+        .metadata_objects()
+        .unwrap()
+        .iter()
+        .map(|(_, n)| n)
+        .sum();
     assert!(metadata_bytes < big.len() as u64 / 100);
-    for entry in fs::read_dir(&output).unwrap() {
-        let name = entry.unwrap().file_name();
-        assert!(
-            [".mersync", "hello", "removed", "stable", "big"]
-                .iter()
-                .any(|expected| name == *expected)
-        );
-    }
-    assert!(!output.join(".mersync").read_dir().unwrap().any(|e| {
-        let name = e.unwrap().file_name();
-        let name = name.to_string_lossy();
-        name.starts_with(".staging-") || name.starts_with(".backup-")
-    }));
-    let package = t.path().join("package");
-    let changes = package.join("changes.json");
-    run(&[
-        "sync",
-        "--url",
-        &url,
-        "--mode",
-        "incremental",
-        "--from",
-        from,
-        "--target",
-        to,
-        "--state",
-        output.join(".mersync").to_str().unwrap(),
-        "--output",
-        package.to_str().unwrap(),
-        "--changes",
-        changes.to_str().unwrap(),
-    ]);
+    // The directory records itself relative to .mersync, so it can be moved.
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.join(".mersync/config.json")).unwrap()).unwrap();
+    assert_eq!(config["output"], "..");
+    let output = cwd.join("moved");
+    fs::rename(cwd.join("installed"), &output).unwrap();
+    assert!(mersync(&output, &["sync", "--target", &to]).contains("Updated"));
+    mersync(&output, &["verify"]);
+    let status = mersync(&output, &["status"]);
+    assert!(status.contains(&output.canonicalize().unwrap().display().to_string()));
+    let exported = mersync(
+        &output,
+        &["export", "--from", &from, "--target", &to, "../package"],
+    );
+    assert!(exported.starts_with("Exported "), "{exported}");
+    let package = cwd.join("package");
     assert_eq!(fs::read(package.join("files/hello")).unwrap(), b"new");
-    let report: serde_json::Value = serde_json::from_slice(&fs::read(changes).unwrap()).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(package.join("changes.json")).unwrap()).unwrap();
     assert!(
         report["changes"]
             .as_array()
@@ -203,7 +210,7 @@ fn file_url_sync_update_rollback_and_incremental_export() {
 }
 
 #[test]
-fn sync_with_local_state_and_discover_from_subdirectory() {
+fn http_sync_discovers_the_directory_from_subdirectories() {
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -215,21 +222,15 @@ fn sync_with_local_state_and_discover_from_subdirectory() {
         time::Duration,
     };
     let t = tempfile::tempdir().unwrap();
-    let src = t.path().join("source");
-    let repo = t.path().join("repo");
-    let output = t.path().join("installed");
+    let cwd = t.path();
+    let (src, repo, output) = (cwd.join("source"), cwd.join("repo"), cwd.join("installed"));
     fs::create_dir(&src).unwrap();
-    fs::create_dir(&output).unwrap();
     fs::write(src.join("hello"), b"hello").unwrap();
     fs::create_dir(src.join("sub")).unwrap();
-    let snapshot = run(&[
-        "publish",
-        "--source",
-        src.to_str().unwrap(),
-        "--store",
-        repo.to_str().unwrap(),
-    ]);
-    let root = snapshot["root"].as_str().unwrap();
+    let root = json(cwd, &["publish", "source", "repo"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
@@ -280,76 +281,41 @@ fn sync_with_local_state_and_discover_from_subdirectory() {
             }
         }
     });
-    let invoke = |cwd: &std::path::Path, args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_mersync"))
-            .current_dir(cwd)
-            .arg("--json")
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let init = invoke(t.path(), &["init", output.to_str().unwrap()]);
-    assert!(
-        init.status.success(),
-        "{}",
-        String::from_utf8_lossy(&init.stderr)
-    );
-    let init_again = invoke(&output, &["init"]);
-    assert!(init_again.status.success());
-    let empty_status = invoke(&output, &["status"]);
-    assert!(empty_status.status.success());
-    let empty_status: serde_json::Value = serde_json::from_slice(&empty_status.stdout).unwrap();
-    assert!(empty_status["active"].is_null());
-    let args = ["sync", "--url", &url, "--allow-http", "--target", "latest"];
-    let first = invoke(&output, &args);
-    let second = invoke(&output.join("sub"), &args);
+    assert!(fails(cwd, &["init", "installed", "--url", &url]).contains("--allow-http"));
+    let init = mersync(cwd, &["init", "installed", "--url", &url, "--allow-http"]);
+    assert!(init.contains("mersync sync"), "{init}");
+    let empty = json(&output, &["status"]);
+    assert!(empty["active"].is_null());
+    assert_eq!(empty["url"], url.as_str());
+    let first = mersync(&output, &["sync"]);
+    let second = json(&output.join("sub"), &["sync"]);
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
-    assert!(
-        first.status.success(),
-        "{}",
-        String::from_utf8_lossy(&first.stderr)
-    );
-    assert!(
-        second.status.success(),
-        "{}",
-        String::from_utf8_lossy(&second.stderr)
-    );
-    let result: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
-    assert_eq!(result["result"]["unchanged"], true);
-    assert!(output.join(".mersync/metadata.db").is_file());
-    assert!(!output.join(".mersync/cache").exists());
-    assert!(output.join(".mersync/output.json").is_file());
-    assert!(!output.join(".mersync/journal.json").exists());
+    assert!(first.contains("downloaded in"), "{first}");
+    assert_eq!(second["result"]["unchanged"], true);
     assert_eq!(fs::read(output.join("hello")).unwrap(), b"hello");
-    let status = invoke(&output.join("sub"), &["status"]);
-    assert!(
-        status.status.success(),
-        "{}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(status["active"], root);
-    assert_eq!(status["pending"], false);
-    let reinit = invoke(&output, &["init"]);
-    assert!(reinit.status.success());
+    let status = mersync(&output.join("sub"), &["status"]);
+    assert!(status.contains(&format!("Snapshot   {root}")), "{status}");
+    assert!(!status.contains("interrupted"));
+    // Re-running init keeps the configured store and installed files.
+    mersync(&output, &["init"]);
+    assert_eq!(json(&output, &["status"])["url"], url.as_str());
     assert_eq!(fs::read(output.join("hello")).unwrap(), b"hello");
-    let verify = invoke(t.path(), &["verify", "--output", output.to_str().unwrap()]);
-    assert!(
-        verify.status.success(),
-        "{}",
-        String::from_utf8_lossy(&verify.stderr)
+    mersync(cwd, &["-C", "installed/sub", "verify"]);
+    // A nested mersync directory is found before its parent.
+    mersync(&output, &["init", "nested"]);
+    fs::create_dir(output.join("nested/child")).unwrap();
+    let nested = json(&output.join("nested/child"), &["status"]);
+    assert!(nested["active"].is_null());
+    assert_eq!(
+        nested["output"],
+        output
+            .join("nested")
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
     );
-    let nested = output.join("nested");
-    let init_nested = invoke(&output, &["init", "nested"]);
-    assert!(init_nested.status.success());
-    fs::create_dir(nested.join("child")).unwrap();
-    let nested_status = invoke(&nested.join("child"), &["status"]);
-    assert!(nested_status.status.success());
-    let nested_status: serde_json::Value = serde_json::from_slice(&nested_status.stdout).unwrap();
-    assert!(nested_status["active"].is_null());
-    assert_eq!(nested_status["output"], nested.to_str().unwrap());
-    let missing = invoke(&src, &["status"]);
-    assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("no .mersync directory found"));
+    assert!(fails(&output.join("nested"), &["sync"]).contains("no store configured"));
+    assert!(fails(&src, &["status"]).contains("not inside a mersync directory"));
 }

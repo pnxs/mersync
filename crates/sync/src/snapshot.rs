@@ -330,16 +330,7 @@ pub fn sync_snapshot(
     };
     let (root, _) = tree::snapshot(source, target)?;
     validate_root(source, root)?;
-    let config = state.join("output.json");
-    if config.exists() {
-        let stored: PathBuf =
-            serde_json::from_slice(&bounded_read(&config, 65536)?).or_invalid()?;
-        if stored != output {
-            return Err(invalid("state belongs to another output"));
-        }
-    } else {
-        atomic_write(&config, &serde_json::to_vec(&output).or_invalid()?)?;
-    }
+    Config::bind(&state, &output)?;
     let journal_path = state.join("journal.json");
     // After an interrupted sync the installed files are checked by content.
     let recovered = journal_path.exists();

@@ -85,6 +85,59 @@ enum Backend {
         root: std::path::PathBuf,
     },
 }
+impl Backend {
+    fn open(url: &str, allow_http: bool) -> Result<Self> {
+        let mut base = reqwest::Url::parse(url).or_invalid()?;
+        if base.query().is_some()
+            || base.fragment().is_some()
+            || !base.username().is_empty()
+            || base.password().is_some()
+        {
+            return Err(invalid(
+                "source URL must not contain query/fragment/credentials",
+            ));
+        }
+        if base.scheme() == "file" {
+            let root = base
+                .to_file_path()
+                .map_err(|_| invalid("file URL must specify a local absolute directory path"))?;
+            let root = root.canonicalize()?;
+            let is_dir = |p: &str| {
+                std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.file_type().is_dir())
+            };
+            if !is_dir("v2/refs") || !is_dir("v2/packs") {
+                return Err(invalid("file URL must point to a mersync store directory"));
+            }
+            return Ok(Self::File { root });
+        }
+        if !matches!(base.scheme(), "https" | "http") || (!allow_http && base.scheme() != "https") {
+            return Err(invalid(
+                "source URL must be a file:// or HTTPS directory URL (or explicit --allow-http)",
+            ));
+        }
+        if !base.path().ends_with('/') {
+            base.set_path(&format!("{}/", base.path()));
+        }
+        let policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 || (!allow_http && attempt.url().scheme() != "https") {
+                attempt.error("unsafe/excessive redirect")
+            } else {
+                attempt.follow()
+            }
+        });
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .redirect(policy)
+            .build()
+            .or_invalid()?;
+        Ok(Self::Http { base, client })
+    }
+}
+/// Check that `url` is an acceptable source URL without contacting it.
+pub fn check_url(url: &str, allow_http: bool) -> Result<()> {
+    Backend::open(url, allow_http).map(drop)
+}
 /// Chunks this close together in one pack are fetched with a single range request.
 const RANGE_GAP: u64 = 16 * 1024;
 /// Upper bound on the bytes of one coalesced range request.
@@ -133,58 +186,8 @@ pub struct UrlSource {
 }
 impl UrlSource {
     pub fn new(url: &str, cache: Store, allow_http: bool) -> Result<Self> {
-        let mut base = reqwest::Url::parse(url).or_invalid()?;
-        if base.query().is_some()
-            || base.fragment().is_some()
-            || !base.username().is_empty()
-            || base.password().is_some()
-        {
-            return Err(invalid(
-                "source URL must not contain query/fragment/credentials",
-            ));
-        }
-        if base.scheme() == "file" {
-            let root = base
-                .to_file_path()
-                .map_err(|_| invalid("file URL must specify a local absolute directory path"))?;
-            let root = root.canonicalize()?;
-            let is_dir = |p: &str| {
-                std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.file_type().is_dir())
-            };
-            if !is_dir("v2/refs") || !is_dir("v2/packs") {
-                return Err(invalid("file URL must point to a mersync store directory"));
-            }
-            return Ok(Self {
-                backend: Backend::File { root },
-                refreshes: 0,
-                stash: Stash::default(),
-                cache,
-                metrics: Metrics::default(),
-            });
-        }
-        if !matches!(base.scheme(), "https" | "http") || (!allow_http && base.scheme() != "https") {
-            return Err(invalid(
-                "source URL must be a file:// or HTTPS directory URL (or explicit --allow-http)",
-            ));
-        }
-        if !base.path().ends_with('/') {
-            base.set_path(&format!("{}/", base.path()));
-        }
-        let policy = reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 5 || (!allow_http && attempt.url().scheme() != "https") {
-                attempt.error("unsafe/excessive redirect")
-            } else {
-                attempt.follow()
-            }
-        });
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
-            .redirect(policy)
-            .build()
-            .or_invalid()?;
         Ok(Self {
-            backend: Backend::Http { base, client },
+            backend: Backend::open(url, allow_http)?,
             refreshes: 0,
             stash: Stash::default(),
             cache,

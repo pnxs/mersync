@@ -1,6 +1,8 @@
+mod config;
 pub mod gc;
 mod snapshot;
 pub mod tree;
+pub use config::{CONFIG, Config};
 use mersync_core::{Id, Kind, MAX_DEPTH, Metadata, Object, OrInvalid, Result, invalid};
 use mersync_store::{
     atomic_write, bounded_read, ensure_dir, lock, open_nofollow, remove_if_present, sync_dir,
@@ -332,10 +334,10 @@ pub fn export_incremental(
     if output.exists() {
         return verify_package(source, from, to, &output, rel);
     }
-    let installed = if state.join("output.json").exists() {
-        let installed: PathBuf =
-            serde_json::from_slice(&bounded_read(&state.join("output.json"), 65536)?)
-                .or_invalid()?;
+    let installed = if let Some(installed) = Config::load(&state)?
+        .map(|c| c.output_dir(&state))
+        .transpose()?
+    {
         if active_root(&installed)? == Some(from) && !state.join("journal.json").exists() {
             if verify_tree(source, from, &installed).is_ok() {
                 Some(installed)
