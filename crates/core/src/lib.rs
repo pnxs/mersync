@@ -230,7 +230,7 @@ impl Object {
                 for e in entries {
                     name_valid(&e.name)?;
                     if let Some(anchor) = &e.hardlink {
-                        if e.kind != Kind::File || anchor.split('/').count() > MAX_DEPTH {
+                        if e.kind != Kind::File || anchor.split('/').count() > MAX_DEPTH + 1 {
                             return Err(invalid("invalid hardlink entry"));
                         }
                         for component in anchor.split('/') {
@@ -805,6 +805,18 @@ mod tests {
             Object::decode(&bytes, directory.id().unwrap()).unwrap(),
             directory
         );
+        // A file in the deepest allowed directory has MAX_DEPTH + 1 components.
+        let deepest = vec!["d"; MAX_DEPTH + 1].join("/");
+        let linked = |anchor: String| Object::Directory {
+            metadata: Metadata::default(),
+            entries: vec![Entry {
+                hardlink: Some(anchor),
+                ..entry.clone()
+            }],
+            pages: vec![],
+        };
+        assert!(linked(deepest.clone()).encode().is_ok());
+        assert!(linked(format!("{deepest}/d")).encode().is_err());
         for anchor in [
             "",
             "/absolute",

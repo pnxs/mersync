@@ -207,9 +207,9 @@ impl Index {
             CREATE INDEX IF NOT EXISTS objects_pack ON objects(pack, offset);",
         )
         .map_err(sql)?;
-        let index = Arc::new(Self { db: Mutex::new(db) });
-        index.refresh(root)?;
-        Ok(index)
+        // Rebuilding is only safe under the writer lock (see `Store::writer_lock`):
+        // GC rewrites locations while holding it.
+        Ok(Arc::new(Self { db: Mutex::new(db) }))
     }
     fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.db.lock().map_err(|_| invalid("pack index poisoned"))
@@ -356,6 +356,43 @@ fn insert(tx: &rusqlite::Transaction<'_>, entries: &[(Id, Location)], replace: b
             .map_err(sql)?;
     }
     Ok(())
+}
+/// Merge `others` into `index` unless the result would name more than `max_packs`
+/// packs. Earlier locations win for duplicate IDs. Returns whether it merged.
+fn merge_into(index: &mut PackIndex, others: Vec<PackIndex>, max_packs: usize) -> bool {
+    let mut packs = index.packs.clone();
+    for other in &others {
+        packs.extend(&other.packs);
+    }
+    if packs.len() > max_packs {
+        return false;
+    }
+    let mut all: BTreeMap<Id, Location> = index.entries.drain(..).collect();
+    for (id, loc) in others.into_iter().flat_map(|o| o.entries) {
+        all.entry(id).or_insert(loc);
+    }
+    index.packs = packs;
+    index.entries = all.into_iter().collect();
+    true
+}
+/// Split ID-sorted entries into indexes naming at most `max_packs` packs each.
+fn split_by_packs(
+    entries: Vec<(Id, Location)>,
+    lengths: &BTreeMap<Id, u64>,
+    max_packs: usize,
+) -> Vec<PackIndex> {
+    let mut out = vec![PackIndex::default()];
+    for (id, loc) in entries {
+        let current = out.last_mut().unwrap();
+        if !current.packs.contains_key(&loc.pack) && current.packs.len() == max_packs {
+            out.push(PackIndex::default());
+        }
+        let current = out.last_mut().unwrap();
+        current.packs.insert(loc.pack, lengths[&loc.pack]);
+        current.entries.push((id, loc));
+    }
+    out.retain(|i| !i.entries.is_empty());
+    out
 }
 pub(super) fn read_list(root: &Path) -> Result<BTreeSet<Id>> {
     parse_list(&bounded_read(&root.join(INDEX_LIST), MAX_INDEX_LIST_BYTES)?)
@@ -574,16 +611,14 @@ impl Store {
             if level.len() + 1 < MERGE_INDEXES {
                 break;
             }
-            let mut all: BTreeMap<Id, Location> = index.entries.drain(..).collect();
-            for name in level.drain(..) {
-                let old = read_index(&self.root, name)?;
-                index.packs.extend(old.packs);
-                for (id, loc) in old.entries {
-                    all.entry(id).or_insert(loc);
-                }
-                merged.insert(name);
+            let others = level
+                .iter()
+                .map(|name| read_index(&self.root, *name))
+                .collect::<Result<Vec<_>>>()?;
+            if !merge_into(&mut index, others, MAX_INDEX_PACKS) {
+                break;
             }
-            index.entries = all.into_iter().collect();
+            merged.extend(level.drain(..));
         }
         let bytes = encode_index(&index);
         let name = index_id(&bytes);
@@ -699,19 +734,21 @@ impl Store {
                     break;
                 };
                 after = Some(*last);
-                let mut packs = BTreeMap::new();
+                let mut lengths = BTreeMap::new();
                 for (_, loc) in &entries {
-                    if let std::collections::btree_map::Entry::Vacant(v) = packs.entry(loc.pack) {
+                    if let std::collections::btree_map::Entry::Vacant(v) = lengths.entry(loc.pack) {
                         let path = pack_path(&self.root, loc.pack, "pack");
                         v.insert(fs::symlink_metadata(path)?.len());
                     }
                 }
-                let n = entries.len() as u64;
-                let bytes = encode_index(&PackIndex { packs, entries });
-                let name = index_id(&bytes);
-                write_synced(&dir, &format!("{name}.idx"), &bytes)?;
-                names.insert(name);
-                counts.push((name, n));
+                for index in split_by_packs(entries, &lengths, MAX_INDEX_PACKS) {
+                    let n = index.entries.len() as u64;
+                    let bytes = encode_index(&index);
+                    let name = index_id(&bytes);
+                    write_synced(&dir, &format!("{name}.idx"), &bytes)?;
+                    names.insert(name);
+                    counts.push((name, n));
+                }
             }
             sync_dir(&dir)?;
             atomic_write(&self.root.join(INDEX_LIST), &encode_list(&names))?;
@@ -795,6 +832,7 @@ mod tests {
             0
         );
         // The lookup table is derived state.
+        drop(_lock);
         drop(store);
         for name in ["index.db", "index.db-wal", "index.db-shm"] {
             let _ = fs::remove_file(t.path().join("private").join(name));
@@ -856,6 +894,67 @@ mod tests {
         for (i, id) in ids.iter().enumerate() {
             assert_eq!(reopened.data(*id, 4).unwrap(), (i as u32).to_le_bytes());
         }
+    }
+    #[test]
+    fn merged_and_rewritten_indexes_respect_the_pack_limit() {
+        let loc = |pack: u8, offset| Location {
+            pack: Id([pack; 32]),
+            offset,
+            length: 1,
+        };
+        let single = |id: u8, pack: u8| PackIndex {
+            packs: [(Id([pack; 32]), 10)].into(),
+            entries: vec![(Id([id; 32]), loc(pack, 0))],
+        };
+        let mut index = single(1, 1);
+        assert!(!merge_into(&mut index, vec![single(2, 2), single(3, 3)], 2));
+        assert_eq!(
+            index,
+            single(1, 1),
+            "a rejected merge leaves the index unchanged"
+        );
+        assert!(merge_into(&mut index, vec![single(2, 2), single(1, 1)], 2));
+        assert_eq!(index.packs.len(), 2);
+        assert_eq!(index.entries.len(), 2);
+        let lengths: BTreeMap<_, _> = (1..=5).map(|p| (Id([p; 32]), 10)).collect();
+        let entries: Vec<_> = (1..=5).map(|i| (Id([i; 32]), loc(i, 0))).collect();
+        let split = split_by_packs(entries.clone(), &lengths, 2);
+        assert_eq!(
+            split.iter().map(|i| i.packs.len()).collect::<Vec<_>>(),
+            vec![2, 2, 1]
+        );
+        assert_eq!(
+            split
+                .into_iter()
+                .flat_map(|i| i.entries)
+                .collect::<Vec<_>>(),
+            entries
+        );
+    }
+    #[test]
+    fn opening_never_rebuilds_the_index_while_a_writer_holds_the_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::create(t.path(), Format::V2).unwrap();
+        let id = store.put_data(b"kept").unwrap();
+        let guard = store.writer_lock().unwrap();
+        // Simulate GC mid-rewrite: the table no longer matches the published list.
+        store.pack_index().invalidate().unwrap();
+        let other = Store::new(t.path()).unwrap();
+        assert!(other.writer_lock().is_err());
+        assert_eq!(
+            store
+                .pack_index()
+                .conn()
+                .unwrap()
+                .query_row("SELECT count(*) FROM indexes", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "a concurrent open left the writer's table alone"
+        );
+        drop(guard);
+        // The next writer brings the table up to date again.
+        let _guard = other.writer_lock().unwrap();
+        assert_eq!(other.data(id, 4).unwrap(), b"kept");
     }
     #[test]
     fn verify_modes_check_existing_objects() {

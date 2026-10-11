@@ -66,7 +66,11 @@ impl Store {
             && !self.root.join("metadata.db").exists()
             && (self.root.join("v1").exists() || self.root.join("v2").exists())
         {
-            return lock(&self.root.join("private"));
+            let guard = lock(&self.root.join("private"))?;
+            if let Some(index) = &self.packs {
+                index.refresh(&self.root)?;
+            }
+            return Ok(guard);
         }
         ensure_dir(&self.root)?;
         let f = OpenOptions::new()

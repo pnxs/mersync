@@ -171,6 +171,8 @@ impl Store {
                     atomic_write(&list, b"")?;
                 }
                 s.packs = Some(pack::Index::open(&s.root)?);
+                // Bring the lookup table up to date unless another writer is active.
+                drop(s.writer_lock());
             }
         }
         Ok(s)
