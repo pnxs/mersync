@@ -13,7 +13,12 @@ cargo test --workspace
 
 The binary is `target/release/mersync`. Tests open a localhost HTTP listener, so restricted sandboxes need permission for that test command.
 
-Commands print readable text. Add `--json` to any command for one machine-readable JSON object (the change list for `diff`), and `-C DIR` to run as if started in `DIR`.
+Commands print readable text. Options for every command:
+
+- `--json` prints one machine-readable JSON object instead (the change list for `diff`).
+- `-q`/`--quiet` prints nothing except errors; the exit status still reports failure.
+- `--debug[=LEVEL]` prints diagnostic traces to stderr. `--debug` (level `debug`) shows every HTTP request or local store read with its byte range, status, size and kind (metadata, chunks or prefetch), index loading, and each file a sync writes. `--debug=trace` adds every object lookup (local cache, prefetch or pack location) and each unchanged or linked file. `info`, `warn` and `error` narrow the output. Without `--debug`, warnings such as HTTP retries are shown unless `--quiet` is given; `RUST_LOG` can still select any target.
+- `-C DIR` runs as if started in `DIR`.
 
 ## Publish and serve
 
@@ -64,7 +69,7 @@ Consumers read files directly in `installed/`. The output matches the published 
 
 `.mersync/` contains `metadata.db` (a SQLite database of verified Merkle metadata, cached pack index entries and retention/recovery markers), `root` (the installed snapshot hash), `config.json` (the store URL and the directory relative to `.mersync/`, so a directory can be moved), `lock`, `metadata.lock`, and a temporary `journal.json` for interrupted syncs. SQLite keeps `metadata.db-wal`/`-shm` files next to it while open.
 
-Sync favours speed over per-file durability. Staged and installed files are not fsynced individually; one filesystem flush happens before installation starts and one before the root marker is written. A sync after a completed sync checks the installed tree by layout, size and metadata only. After an interrupted sync, the installed files are verified by content. If either check fails, the next sync heals the tree: every file is rebuilt, reusing chunks of the installed copy that still verify and downloading the rest. Same-size corruption of an unchanged file is only detected by `mersync verify`, or after an interrupted sync. There is no persistent content-chunk cache and no retained payload generations. Unchanged files use temporary hardlinks while preparing an update; chunks of a changed file are reused directly from its verified installed predecessor. Missing chunks are fetched, verified, and streamed into the new file without being stored separately.
+Sync favours speed over per-file durability. Staged and installed files are not fsynced individually; one filesystem flush happens before installation starts and one before the root marker is written. After a completed sync the installed tree is trusted, so a sync only reads metadata for what changed: an up-to-date sync does no tree walk at all. Files kept unchanged inside a changed directory get a quick size and metadata check and are rebuilt if they differ. After an interrupted sync the installed files are verified by content, and a mismatch heals the tree: every file is rebuilt, reusing chunks of the installed copy that still verify and downloading the rest. Other local modifications are found by `mersync verify`. There is no persistent content-chunk cache and no retained payload generations. Unchanged files use temporary hardlinks while preparing an update; chunks of a changed file are reused directly from its verified installed predecessor. Missing chunks are fetched, verified, and streamed into the new file without being stored separately.
 
 Each declared hardlink group is materialized once and its remaining members are linked to that file, sharing its data blocks. Updates preserve groups and handle joins, splits and anchor removal even when file contents are unchanged. `verify` checks both the file contents and the hardlink relationships, rejecting copied aliases and unexpected sharing between independent files. Hardlinks share writes and inode metadata; they are not copy-on-write.
 
@@ -112,6 +117,10 @@ The baseline's metadata must be available locally or on the retained server snap
 ## Inspect, diff and garbage collection
 
 ```console
+$ mersync tree                      # directories of the installed snapshot
+$ mersync tree --files sub          # one directory, with its files
+$ mersync tree data/big.parquet     # one file with its chunks and offsets
+$ mersync tree --store ./repo --snapshot <root> --all
 $ mersync diff ./repo <old-root> <new-root>
 + added-file
 ~ changed-file
@@ -123,7 +132,7 @@ Would remove 12 objects (3.4 MiB); run again with --apply to delete them.
 $ mersync gc ./repo --apply
 ```
 
-`inspect` verifies and describes a metadata object; chunk bytes are not metadata objects. `diff` lists changes without reading content (`+` added, `~` updated, `-` deleted, `/` marks directories); with `--json` it emits the change-report schema. `gc` only reports unless `--apply` is given, and locks against concurrent publication/downloads. It retains published snapshot roots (`private/retained/`) and client comparison roots (inside `metadata.db`); comparison roots preserve metadata without pinning content. Successful CLI syncs automatically remove orphan cache objects, keeping comparison roots in the metadata database. Published source snapshots and comparison metadata have no automatic retention expiry.
+`tree` shows a snapshot's Merkle tree with hashes: by default only directories (with their numbers of subdirectories and files); `--files` adds files, `--all` shows the raw structure including directory pages, and `--chunks` adds each file's chunk lists. Give a path to show one directory or file; a file is shown with its chunks, sizes and byte offsets. Inside a mersync directory it uses the installed snapshot and paths relative to the current directory; `--store DIR` reads a store (its latest snapshot, or `--snapshot HASH`). `--depth N` limits directory levels and `--full-hashes` prints whole hashes. `inspect` verifies and describes a single metadata object; chunk bytes are not metadata objects. `diff` lists changes without reading content (`+` added, `~` updated, `-` deleted, `/` marks directories); with `--json` it emits the change-report schema. `gc` only reports unless `--apply` is given, and locks against concurrent publication/downloads. It retains published snapshot roots (`private/retained/`). A synced directory's `metadata.db` keeps only the installed snapshot and the latest export target, without chunk lists; the rest is removed automatically once the cache has doubled since its last cleanup, and a changed file's installed copy is re-chunked to find reusable chunks. Published source snapshots and comparison metadata have no automatic retention expiry.
 
 ## Current limits
 

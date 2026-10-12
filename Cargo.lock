@@ -767,6 +767,7 @@ dependencies = [
  "mersync-testkit",
  "serde_json",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -779,6 +780,7 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -786,6 +788,7 @@ name = "mersync-sync"
 version = "0.1.0"
 dependencies = [
  "filetime",
+ "mersync-chunker",
  "mersync-core",
  "mersync-publisher",
  "mersync-store",

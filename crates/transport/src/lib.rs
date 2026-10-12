@@ -1,6 +1,6 @@
 use mersync_core::{Id, MAX_CHUNK, MAX_METADATA, Object, OrInvalid, Result, data_id, invalid};
 use mersync_store::{
-    INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, Store, bounded_read,
+    INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, Root, Store, bounded_read,
     open_nofollow, pack_url, parse_index, parse_list, parse_ref,
 };
 use std::{
@@ -26,7 +26,8 @@ pub trait Source {
     fn clear_pending(&mut self, _id: Id) -> Result<()> {
         Ok(())
     }
-    fn retain(&mut self, _id: Id) -> Result<()> {
+    /// Record `id` as the snapshot kept for `root`; the previous one may be collected.
+    fn keep_root(&mut self, _root: Root, _id: Id) -> Result<()> {
         Ok(())
     }
     fn reused_data(&mut self) {}
@@ -38,7 +39,7 @@ impl Source for Store {
     fn clear_pending(&mut self, id: Id) -> Result<()> {
         Store::clear_pending(self, id)
     }
-    fn retain(&mut self, id: Id) -> Result<()> {
+    fn keep_root(&mut self, _root: Root, id: Id) -> Result<()> {
         Store::retain(self, id)
     }
     fn object(&mut self, id: Id) -> Result<Object> {
@@ -75,6 +76,22 @@ enum Class {
     Metadata,
     Chunk,
     Prefetch,
+}
+impl std::fmt::Display for Class {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Class::Metadata => "metadata",
+            Class::Chunk => "chunks",
+            Class::Prefetch => "prefetch",
+        })
+    }
+}
+/// `bytes=a-b` for a range, `whole file` otherwise (for traces).
+fn describe_range(range: Option<(u64, u64)>) -> String {
+    match range {
+        Some((offset, length)) => format!("bytes={offset}-{}", offset + length.max(1) - 1),
+        None => "whole file".into(),
+    }
 }
 enum Backend {
     Http {
@@ -235,6 +252,12 @@ impl UrlSource {
                 }
             };
             self.metrics.add(b.len(), class);
+            tracing::debug!(
+                "read {} [{}] -> {} bytes ({class})",
+                path.display(),
+                describe_range(range),
+                b.len()
+            );
             return Ok(Some(b));
         }
         let Backend::Http { base, client } = &self.backend else {
@@ -245,7 +268,7 @@ impl UrlSource {
         let mut last = String::new();
         for attempt in 0..4u64 {
             self.metrics.requests += 1;
-            tracing::debug!(path, attempt, ?range, "fetching static file");
+            let started = std::time::Instant::now();
             let mut request = client
                 .get(url.clone())
                 .header(reqwest::header::CACHE_CONTROL, "no-cache");
@@ -262,6 +285,7 @@ impl UrlSource {
                 Ok(response) => {
                     let status = response.status();
                     if status == reqwest::StatusCode::NOT_FOUND {
+                        tracing::debug!("GET {url} [{}] -> 404", describe_range(range));
                         return Ok(None);
                     }
                     if range.is_some() && status == reqwest::StatusCode::OK {
@@ -286,6 +310,12 @@ impl UrlSource {
                                 if expected.is_some_and(|n| n != fetched as u64) {
                                     last = "truncated HTTP response".into();
                                 } else {
+                                    tracing::debug!(
+                                        "GET {url} [{}] -> {}, {fetched} bytes ({class}) in {} ms",
+                                        describe_range(range),
+                                        status.as_u16(),
+                                        started.elapsed().as_millis()
+                                    );
                                     return Ok(Some(b));
                                 }
                             }
@@ -300,6 +330,7 @@ impl UrlSource {
                 Err(e) => last = e.to_string(),
             }
             if attempt < 3 {
+                tracing::warn!("GET {url} failed ({last}); retrying");
                 let jitter = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -316,6 +347,12 @@ impl UrlSource {
         self.refreshes += 1;
         let list = parse_list(list)?;
         let known = self.cache.known_indexes()?;
+        tracing::debug!(
+            "index list: {} indexes, {} new, {} dropped",
+            list.len(),
+            list.difference(&known).count(),
+            known.difference(&list).count()
+        );
         for name in known.difference(&list) {
             self.cache.forget_index(*name)?;
         }
@@ -329,7 +366,13 @@ impl UrlSource {
             else {
                 return Ok(false);
             };
-            self.cache.add_index(*name, &parse_index(&idx, *name)?)?;
+            let index = parse_index(&idx, *name)?;
+            tracing::debug!(
+                "cached index {name}: {} objects in {} packs",
+                index.entries.len(),
+                index.packs.len()
+            );
+            self.cache.add_index(*name, &index)?;
         }
         Ok(true)
     }
@@ -345,8 +388,15 @@ impl UrlSource {
     fn locate(&mut self, id: Id) -> Result<Location> {
         loop {
             if let Some(loc) = self.cache.pack_location(id)? {
+                tracing::trace!(
+                    "object {id}: pack {} bytes={}+{}",
+                    loc.pack,
+                    loc.offset,
+                    loc.length
+                );
                 return Ok(loc);
             }
+            tracing::debug!("object {id} is not in the cached indexes; reloading the list");
             if !self.refresh()? {
                 return Err(invalid(format!(
                     "unavailable object: {id} (not in any listed pack)"
@@ -437,7 +487,14 @@ impl UrlSource {
             }
             located.push((loc, i));
         }
-        for (pack, start, end, members) in Self::runs(located) {
+        let runs = Self::runs(located);
+        tracing::debug!(
+            "fetch {} chunk(s): {} prefetched, {} range request(s)",
+            wanted.len(),
+            wanted.len() - runs.iter().map(|r| r.3.len()).sum::<usize>(),
+            runs.len()
+        );
+        for (pack, start, end, members) in runs {
             let Some(bytes) = self.pack_range(pack, start, end, Class::Chunk)? else {
                 // Removed by server GC: fall back to individual relocation.
                 for (_, i) in members {
@@ -477,7 +534,13 @@ impl UrlSource {
         if located.len() < 2 {
             return Ok(());
         }
-        for (pack, start, end, _) in Self::runs(located) {
+        let runs = Self::runs(located);
+        tracing::debug!(
+            "prefetch {} object(s) in {} range request(s)",
+            runs.iter().map(|r| r.3.len()).sum::<usize>(),
+            runs.len()
+        );
+        for (pack, start, end, _) in runs {
             let mut at = start;
             // Stash windows are bounded so they are never mistaken for chunk runs.
             while at < end {
@@ -498,8 +561,8 @@ impl Source for UrlSource {
     fn clear_pending(&mut self, id: Id) -> Result<()> {
         self.cache.clear_pending(id)
     }
-    fn retain(&mut self, id: Id) -> Result<()> {
-        self.cache.retain(id)
+    fn keep_root(&mut self, root: Root, id: Id) -> Result<()> {
+        self.cache.set_root(root, id)
     }
     fn reused_data(&mut self) {
         self.metrics.objects_reused += 1;
@@ -509,6 +572,7 @@ impl Source for UrlSource {
             match self.cache.object(id) {
                 Ok(object) => {
                     self.metrics.objects_reused += 1;
+                    tracing::trace!("object {id}: local metadata cache");
                     return Ok(object);
                 }
                 // The cache is not fully durable: heal a damaged entry by refetching it.
@@ -519,6 +583,7 @@ impl Source for UrlSource {
             }
         }
         if let Some(b) = self.stash.take(id) {
+            tracing::trace!("object {id}: prefetched");
             return self.cache.import_object(id, &b);
         }
         let b = self.pack_object(id, MAX_METADATA, Class::Metadata)?;

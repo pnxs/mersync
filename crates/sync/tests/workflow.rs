@@ -453,8 +453,25 @@ fn gc_keeps_retained_roots_and_prunes_cached_metadata() {
             hardlinks: false,
         })
         .unwrap();
-    cache.retain(root).unwrap();
-    assert_eq!(mersync_sync::gc::collect(&cache, false).unwrap().objects, 1);
+    cache
+        .set_root(mersync_store::Root::Installed, root)
+        .unwrap();
+    let chunk_lists = |cache: &Store| {
+        cache
+            .metadata_objects()
+            .unwrap()
+            .into_iter()
+            .filter(|(id, _)| matches!(cache.object(*id).unwrap(), Object::ChunkListNode { .. }))
+            .count() as u64
+    };
+    let lists = chunk_lists(&cache);
+    assert!(lists > 0);
+    // The orphan and all chunk lists go; directories and files stay for diffs.
+    assert_eq!(
+        mersync_sync::gc::collect(&cache, false).unwrap().objects,
+        1 + lists
+    );
+    assert_eq!(chunk_lists(&cache), 0);
     tree::diff(&mut cache, root, root, |_| panic!()).unwrap();
 }
 
@@ -630,11 +647,16 @@ fn damaged_or_interrupted_installs_heal_on_next_sync() {
     let output = t.path().join("output");
     sync_snapshot(&mut store, a, &state, &output).unwrap();
 
-    // A truncated file fails the cheap check, so the same target is rebuilt.
+    // An up-to-date sync does not walk the tree; `verify` finds the damage, and an
+    // interrupted sync then heals it (below).
     fs::write(output.join("small"), b"sm").unwrap();
-    let healed = sync_snapshot(&mut store, a, &state, &output).unwrap();
-    assert!(!healed.unchanged);
-    verify_tree(&mut store, a, &output).unwrap();
+    assert!(
+        sync_snapshot(&mut store, a, &state, &output)
+            .unwrap()
+            .unchanged
+    );
+    assert!(verify_tree(&mut store, a, &output).is_err());
+    fs::write(output.join("small"), b"small").unwrap();
 
     // Same-size corruption after an interrupted sync is found by the content check.
     let mut damaged = big.clone();
@@ -651,11 +673,13 @@ fn damaged_or_interrupted_installs_heal_on_next_sync() {
     assert!(!state.join("journal.json").exists());
     verify_tree(&mut store, a, &output).unwrap();
 
-    // A missing file is rebuilt while moving to a new target.
-    fs::write(src.join("small"), b"changed").unwrap();
+    // Moving to a new target checks the kept files of changed directories: a
+    // truncated unchanged sibling of a changed file is rebuilt.
+    fs::write(src.join("dir/new"), b"new").unwrap();
     let b = publish(&src, &store, Params::default(), false).unwrap();
-    fs::remove_file(output.join("dir/big")).unwrap();
-    sync_snapshot(&mut store, b, &state, &output).unwrap();
+    fs::write(output.join("dir/big"), &big[..1000]).unwrap();
+    let result = sync_snapshot(&mut store, b, &state, &output).unwrap();
+    assert_eq!(result.changed_files, 1);
     assert_eq!(active_root(&output).unwrap(), Some(b));
     assert_eq!(fs::read(output.join("dir/big")).unwrap(), big);
     verify_tree(&mut store, b, &output).unwrap();

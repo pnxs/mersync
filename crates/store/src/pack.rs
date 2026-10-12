@@ -606,6 +606,13 @@ impl Store {
         }
         let bytes = encode_index(&index);
         let name = index_id(&bytes);
+        tracing::debug!(
+            "wrote pack {}: {} objects; index {name} covers {} objects ({} merged)",
+            entries[0].1.pack,
+            entries.len(),
+            index.entries.len(),
+            merged.len()
+        );
         let dir = self.root.join("v2/packs");
         write_synced(&dir, &format!("{name}.idx"), &bytes)?;
         sync_dir(&dir)?;
@@ -666,6 +673,10 @@ impl Store {
         if small.len() >= SMALL_PACKS || (!rewrite.is_empty() && !small.is_empty()) {
             rewrite.extend(small);
         }
+        tracing::debug!(
+            "gc: {objects} dead objects ({bytes} bytes); rewriting {} packs",
+            rewrite.len()
+        );
         if dry_run {
             return Ok((objects, bytes));
         }

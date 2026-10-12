@@ -286,6 +286,7 @@ fn publish_file(
     if let Some(group) = group {
         group.file = Some(id);
     }
+    tracing::trace!("{}: {size} bytes as file {id}", path.display());
     Ok((id, hardlink, multiple))
 }
 
@@ -434,12 +435,18 @@ fn publish_dir(
             })
         };
         let mut tree = Fanout::new(|e| page(e, vec![]), |p| page(vec![], p));
+        // A directory with at most FANOUT entries is one object holding its entries;
+        // larger ones refer to pages.
+        let mut small = None;
         if runs.is_empty() {
             buffer.sort_by(|a, b| a.name.cmp(&b.name));
             for pair in buffer.windows(2) {
                 if pair[0].name == pair[1].name {
                     return Err(invalid("sort order/duplicate"));
                 }
+            }
+            if buffer.len() <= FANOUT {
+                small = Some(std::mem::take(&mut buffer));
             }
             for e in buffer {
                 tree.add(e)?;
@@ -477,12 +484,22 @@ fn publish_dir(
                 .reuse
                 .extend(link_free.into_iter().map(|(p, m, id)| (p, (m, id))));
         }
-        let (pages, _) = tree.finish()?;
-        let id = store.put_object(&Object::Directory {
-            metadata: selected(&before, timestamps, false),
-            entries: vec![],
-            pages,
-        })?;
+        let metadata = selected(&before, timestamps, false);
+        let id = match small {
+            Some(entries) => store.put_object(&Object::Directory {
+                metadata,
+                entries,
+                pages: vec![],
+            })?,
+            None => {
+                let (pages, _) = tree.finish()?;
+                store.put_object(&Object::Directory {
+                    metadata,
+                    entries: vec![],
+                    pages,
+                })?
+            }
+        };
         Ok((id, linked))
     })();
     let cleanup = temp.map_or(Ok(()), fs::remove_dir_all);
@@ -528,6 +545,7 @@ pub fn publish(source: &Path, store: &Store, params: Params, timestamps: bool) -
         hardlinks,
     })?;
     store.publish_ref(id)?;
+    tracing::debug!("published snapshot {id} (root directory {root}, hardlinks {hardlinks})");
     Ok(id)
 }
 #[cfg(test)]

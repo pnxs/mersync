@@ -79,8 +79,29 @@ pub fn collect_metadata_locked(store: &Store) -> Result<GcResult> {
             "GC refused: unfinished snapshot download; resume sync first",
         ));
     }
-    collect_database(store, false)
+    // Collecting walks every kept object, so it only runs once the cache has doubled
+    // since the last collection; freed pages are reused without vacuuming.
+    let count = store.object_count()?;
+    let last = store.setting(AFTER_GC)?.unwrap_or(0);
+    if count < (2 * last).max(MIN_OBJECTS) {
+        tracing::debug!("cache cleanup skipped: {count} objects, {last} after the last one");
+        return Ok(GcResult {
+            objects: 0,
+            bytes: 0,
+            dry_run: false,
+        });
+    }
+    let result = collect_database(store, false)?;
+    store.set_setting(AFTER_GC, count - result.objects)?;
+    tracing::debug!(
+        "cache cleanup removed {} of {count} objects",
+        result.objects
+    );
+    Ok(result)
 }
+const AFTER_GC: &str = "objects_after_gc";
+/// Caches smaller than this are never worth a collection pass.
+const MIN_OBJECTS: u64 = 1024;
 
 fn mark_database(
     store: &Store,
@@ -94,14 +115,19 @@ fn mark_database(
     if !live.insert(id) || !store.contains(id)? {
         return Ok(());
     }
-    for child in store.object(id)?.children() {
+    let object = store.object(id)?;
+    // Chunk lists are only needed during a sync; changed files are re-chunked locally.
+    if matches!(object, Object::File { .. }) {
+        return Ok(());
+    }
+    for child in object.children() {
         mark_database(store, child, live, depth + 1)?;
     }
     Ok(())
 }
 fn collect_database(store: &Store, dry_run: bool) -> Result<GcResult> {
     let mut live = std::collections::BTreeSet::new();
-    for root in store.metadata_refs("retained")? {
+    for root in store.retained()? {
         mark_database(store, root, &mut live, 0)?;
     }
     let mut result = GcResult {

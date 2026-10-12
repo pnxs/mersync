@@ -40,6 +40,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS pack_objects (id BLOB NOT NULL CHECK(length(id)=32), idx BLOB NOT NULL, pack BLOB NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, PRIMARY KEY(id,idx)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS pack_objects_idx ON pack_objects(idx);
             CREATE INDEX IF NOT EXISTS pack_objects_range ON pack_objects(pack, offset);
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
             PRAGMA user_version=1;") .map_err(sql)?;
         let s = Self {
             root: s.root,
@@ -247,6 +248,38 @@ impl Store {
         c.execute(query, params![kind, &id.0[..]]).map_err(sql)?;
         Ok(())
     }
+    /// Number of cached metadata objects.
+    pub fn object_count(&self) -> Result<u64> {
+        self.connection()?
+            .query_row("SELECT count(*) FROM objects", [], |r| r.get(0))
+            .map_err(sql)
+    }
+    pub fn setting(&self, key: &str) -> Result<Option<u64>> {
+        self.connection()?
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(sql)
+    }
+    pub fn set_setting(&self, key: &str, value: u64) -> Result<()> {
+        self.connection()?
+            .execute(
+                "INSERT OR REPLACE INTO settings VALUES (?1,?2)",
+                params![key, value],
+            )
+            .map_err(sql)?;
+        Ok(())
+    }
+    pub(super) fn replace_refs(&self, kind: &str, id: Id) -> Result<()> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql)?;
+        tx.execute("DELETE FROM refs WHERE kind=?1", params![kind])
+            .map_err(sql)?;
+        tx.execute("INSERT INTO refs VALUES (?1,?2)", params![kind, &id.0[..]])
+            .map_err(sql)?;
+        tx.commit().map_err(sql)
+    }
     pub fn metadata_refs(&self, kind: &str) -> Result<Vec<Id>> {
         let c = self.connection()?;
         let mut stmt = c
@@ -289,7 +322,6 @@ impl Store {
             }
         }
         tx.commit().map_err(sql)?;
-        c.execute_batch("VACUUM;").map_err(sql)?;
         Ok(())
     }
 }
@@ -310,7 +342,7 @@ mod tests {
         let s = Store::metadata(t.path()).unwrap();
         let id = s.put_object(&snapshot()).unwrap();
         s.pending(id).unwrap();
-        s.retain(id).unwrap();
+        s.set_root(Root::Installed, id).unwrap();
         assert!(s.put_data(b"payload").is_err());
         assert!(
             s.import_object(Id([2; 32]), &snapshot().encode().unwrap())
@@ -326,7 +358,19 @@ mod tests {
         let s = Store::metadata(t.path()).unwrap();
         assert_eq!(s.object(id).unwrap(), snapshot());
         assert_eq!(s.metadata_refs("pending").unwrap(), vec![id]);
-        assert_eq!(s.metadata_refs("retained").unwrap(), vec![id]);
+        assert_eq!(s.retained().unwrap(), vec![id]);
+        // A newer installed snapshot replaces the old root.
+        let newer = s
+            .put_object(&Object::Snapshot {
+                root: Id([2; 32]),
+                params: Default::default(),
+                hardlinks: false,
+            })
+            .unwrap();
+        s.set_root(Root::Installed, newer).unwrap();
+        assert_eq!(s.retained().unwrap(), vec![newer]);
+        s.set_root(Root::Installed, id).unwrap();
+        assert!(s.retain(id).is_err());
         s.clear_pending(id).unwrap();
         assert!(s.metadata_refs("pending").unwrap().is_empty());
         s.connection()

@@ -11,8 +11,16 @@ use std::{
 pub(super) struct MaterializedLinks {
     groups: BTreeMap<String, (Id, PathBuf)>,
     heal: bool,
+    /// Staging root, so traces can show tree-relative paths.
+    root: PathBuf,
 }
 impl MaterializedLinks {
+    fn show(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    }
     pub(super) fn link(&self, anchor: Option<&str>, id: Id, path: &Path) -> Result<bool> {
         if let Some((expected, first)) = anchor.and_then(|a| self.groups.get(a)) {
             if *expected != id {
@@ -82,6 +90,8 @@ struct ReuseSource<'a> {
     source: &'a mut dyn Source,
     file: File,
     chunks: BTreeMap<Id, (u64, u64)>,
+    /// Chunks taken from the installed predecessor (for traces).
+    reused: u64,
 }
 impl Source for ReuseSource<'_> {
     fn object(&mut self, id: Id) -> Result<Object> {
@@ -125,6 +135,7 @@ impl ReuseSource<'_> {
             // A damaged predecessor may be short; such chunks are downloaded instead.
             if self.file.read_exact(&mut b).is_ok() && mersync_core::data_id(&b) == id {
                 self.source.reused_data();
+                self.reused += 1;
                 return Ok(Some(b));
             }
         }
@@ -138,37 +149,38 @@ pub(super) fn materialize_reusing_file(
     old: Option<Id>,
     original: &Path,
     path: &Path,
-) -> Result<u64> {
+) -> Result<(u64, u64)> {
     let Some(old) = old else {
-        return materialize_file(source, id, path);
+        return Ok((materialize_file(source, id, path)?, 0));
     };
-    let (_, _, tree, _) = file_object(source, old)?;
-    let mut chunks = BTreeMap::new();
-    if let Some(tree) = tree {
-        let mut offset = 0u64;
-        tree::chunks(source, tree, |_, id, length| {
-            chunks.entry(id).or_insert((offset, length));
-            offset = offset
-                .checked_add(length)
-                .ok_or_else(|| invalid("chunk offset overflow"))?;
-            Ok(())
-        })?;
-    }
     // A missing or replaced predecessor (e.g. after an interrupted sync) is rebuilt
     // from the source alone.
-    let file = match open_nofollow(original) {
+    let mut file = match open_nofollow(original) {
         Ok(file) if file.metadata()?.is_file() => file,
-        _ => return materialize_file(source, id, path),
+        _ => return Ok((materialize_file(source, id, path)?, 0)),
     };
-    materialize_file(
-        &mut ReuseSource {
-            source,
-            file,
-            chunks,
-        },
-        id,
-        path,
-    )
+    // Chunk lists are not cached between syncs: re-chunk the installed copy with its
+    // snapshot's parameters, which reproduces its chunk boundaries and IDs.
+    let Object::File { params, .. } = source.object(old)? else {
+        return Err(invalid("expected File"));
+    };
+    let mut chunks = BTreeMap::new();
+    let mut offset = 0u64;
+    mersync_chunker::split(&mut file, params, |b| {
+        chunks
+            .entry(mersync_core::data_id(b))
+            .or_insert((offset, b.len() as u64));
+        offset += b.len() as u64;
+        Ok(())
+    })?;
+    let mut reuse = ReuseSource {
+        source,
+        file,
+        chunks,
+        reused: 0,
+    };
+    let written = materialize_file(&mut reuse, id, path)?;
+    Ok((written, reuse.reused))
 }
 
 fn stage_dir(
@@ -184,6 +196,9 @@ fn stage_dir(
         return Err(invalid("tree depth limit"));
     }
     ensure_dir(stage)?;
+    // Inside an unchanged directory the installed files are trusted as they are; in a
+    // changed one, files kept from the installed tree get a cheap stat check.
+    let changed = old != Some(id);
     let mut new_dir = Directory::new(source, id)?;
     let mut old_dir = old.map(|id| Directory::new(source, id)).transpose()?;
     let mut old_entry = match &mut old_dir {
@@ -204,17 +219,29 @@ fn stage_dir(
         let original = original.join(&e.name);
         let written = match e.kind {
             Kind::Directory => stage_dir(source, e.id, old, &original, &p, depth + 1, links)?,
-            Kind::File if links.link(e.hardlink.as_deref(), e.id, &p)? => 0,
+            Kind::File if links.link(e.hardlink.as_deref(), e.id, &p)? => {
+                tracing::trace!("{}: linked into its hardlink group", links.show(&p));
+                0
+            }
             // An untrusted installed tree is rebuilt, reusing its chunks that still verify.
             Kind::File
                 if !links.heal
                     && old == Some(e.id)
-                    && old_entry.as_ref().is_some_and(|o| o.hardlink == e.hardlink) =>
+                    && old_entry.as_ref().is_some_and(|o| o.hardlink == e.hardlink)
+                    && (!changed || kept_file_matches(source, e.id, &original, links, &p)?) =>
             {
+                tracing::trace!("{}: unchanged, kept", links.show(&p));
                 fs::hard_link(&original, &p)?;
                 0
             }
-            Kind::File => materialize_reusing_file(source, e.id, old, &original, &p)?,
+            Kind::File => {
+                let (written, reused) = materialize_reusing_file(source, e.id, old, &original, &p)?;
+                tracing::debug!(
+                    "{}: written, {written} bytes ({reused} chunks reused locally)",
+                    links.show(&p)
+                );
+                written
+            }
         };
         if e.kind == Kind::File {
             links.remember(e.hardlink.as_deref(), e.id, &p);
@@ -227,6 +254,31 @@ fn stage_dir(
     Ok(bytes)
 }
 
+/// Whether an installed file still has the type, length and selected metadata of its
+/// File object; otherwise it is rebuilt.
+fn kept_file_matches(
+    source: &mut dyn Source,
+    id: Id,
+    installed: &Path,
+    links: &MaterializedLinks,
+    staged: &Path,
+) -> Result<bool> {
+    let Object::File { size, metadata, .. } = source.object(id)? else {
+        return Err(invalid("expected File"));
+    };
+    let matches = fs::symlink_metadata(installed).is_ok_and(|m| {
+        m.is_file()
+            && m.len() == size
+            && mersync_publisher::selected(&m, metadata.mtime.is_some(), true) == metadata
+    });
+    if !matches {
+        tracing::warn!(
+            "{}: installed copy differs from its snapshot; rebuilding",
+            links.show(staged)
+        );
+    }
+    Ok(matches)
+}
 fn transaction_paths(meta: &Path, journal: &Journal) -> Result<(PathBuf, PathBuf)> {
     if !journal.staging.starts_with(".staging-")
         || journal.staging.contains('/')
@@ -282,11 +334,10 @@ fn finish_install(
             }
         }
         apply_metadata(output, &d.metadata, false)?;
-        // Staged files were verified while being written; check the installed layout.
-        verify_tree_shallow(source, journal.target, output)?;
-        // One flush makes the installed tree durable before the root marker names it.
+        // Staged files were verified while being written and the moves are checked
+        // above, so the installed tree is not walked again. One flush makes the installed tree durable before the root marker names it.
         sync_filesystem(output)?;
-        source.retain(journal.target)?;
+        source.keep_root(Root::Installed, journal.target)?;
         write_ref(&pointer, journal.target)?;
     }
     // After the root marker is durable, interrupted cleanup may safely be repeated.
@@ -354,20 +405,15 @@ pub fn sync_snapshot(
         sync_dir(&state)?;
     }
     let previous = active_root(&output)?;
-    // A completed previous sync is trusted after a cheap layout/metadata check. If that
-    // fails, or the last sync was interrupted and its content check fails, the tree is
-    // healed: every file is rebuilt from verified local chunks plus downloads.
+    // A completed previous sync is trusted without walking the tree; kept files in
+    // changed directories are checked while staging. After an interrupted sync the
+    // installed content is verified, and a mismatch heals the tree: every file is
+    // rebuilt from verified local chunks plus downloads.
     let trusted = match previous {
-        Some(previous) => {
-            let check = if recovered {
-                verify_tree(source, previous, &output)
-            } else {
-                verify_tree_shallow(source, previous, &output)
-            };
-            check
-                .inspect_err(|e| tracing::warn!(%e, "installed tree does not verify; healing"))
-                .is_ok()
-        }
+        Some(previous) if recovered => verify_tree(source, previous, &output)
+            .inspect_err(|e| tracing::warn!(%e, "installed tree does not verify; healing"))
+            .is_ok(),
+        Some(_) => true,
         None => {
             for e in fs::read_dir(&output)? {
                 if e?.file_name() != ".mersync" {
@@ -377,8 +423,17 @@ pub fn sync_snapshot(
             true
         }
     };
+    tracing::debug!(
+        "target {target}, installed {}, installed tree {}",
+        previous.map_or("nothing".into(), |p| p.to_string()),
+        if trusted {
+            "trusted"
+        } else {
+            "untrusted, healing"
+        }
+    );
     if previous == Some(target) && trusted {
-        source.retain(target)?;
+        source.keep_root(Root::Installed, target)?;
         source.clear_pending(target)?;
         return Ok(SyncResult {
             target,
@@ -420,13 +475,12 @@ pub fn sync_snapshot(
         0,
         &mut MaterializedLinks {
             heal: !trusted,
+            root: stage.clone(),
             ..Default::default()
         },
     )?;
-    // Reconstructed files were digest-checked while written; unchanged files were
-    // hardlinked from the checked installed tree.
-    verify_tree_shallow(source, target, &stage)?;
-    // Staged data must be durable before installation starts moving entries.
+    // Reconstructed files were digest-checked while written and kept files were
+    // checked when linked, so the staged tree is not walked again. Staged data must be durable before installation starts moving entries.
     sync_filesystem(&stage)?;
     journal.phase = Phase::Installing;
     atomic_write(&journal_path, &serde_json::to_vec(&journal).or_invalid()?)?;

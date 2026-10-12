@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 mersync-core.workspace = true
+tracing.workspace = true
 mersync-chunker.workspace = true
 mersync-store.workspace = true
 serde_json.workspace = true

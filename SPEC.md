@@ -104,7 +104,7 @@ GET v2/packs/{pack}.pack  Range: bytes=a-b      -> 206 with exactly those bytes
 Inputs: source URL, target root hash or `latest`, local active root, local cache path, output directory.
 
 1. Resolve and pin target snapshot root.
-2. Validate snapshot object and schema. Reserve `.mersync` at the snapshot root. Check the installed tree (layout and metadata after a completed sync, content after an interrupted one); if the root is identical and the check passes, exit without content transfer. If the check fails, rebuild the tree from verified local chunks and downloads.
+2. Validate snapshot object and schema. Reserve `.mersync` at the snapshot root. Trust the installed tree after a completed sync; after an interrupted one, verify its content and rebuild it from verified local chunks and downloads if it differs. If the root is identical, exit without content transfer or a tree walk. Files kept unchanged in changed directories get a size/metadata check and are rebuilt if they differ.
 3. Traverse target Merkle tree lazily. Compare locally available old nodes where possible; skip matching hashes. Build a bounded work queue for changed files and missing chunks.
 4. Query the local metadata store first. Reuse content chunks by validated hash from a changed file's installed predecessor; fetch remaining chunks and stream them into the new file without persisting separate chunk objects.
 5. Materialize the target tree into a staging directory within `.mersync`, using temporary hardlinks for unchanged files without mutating their metadata. Materialize each declared source hardlink group once and link its members, including across directories. Split or join groups correctly when topology changes without content changes. Changed files temporarily require old/new content space. Never alter installed files during preparation.
@@ -167,7 +167,7 @@ The sync examples assume `./repo` is exposed at `https://example.invalid/` by a 
 
 `clone URL [DIR]` creates the directory (default: current directory), records the store and installs the latest snapshot. `init [DIR] [--url URL]` prepares a directory without syncing, or changes its store. `sync`, `export`, `status`, and `verify` discover the nearest directory containing `.mersync` by walking from the current directory (or `-C DIR`) to the filesystem root. `.mersync/config.json` records the directory relative to `.mersync` (so the directory can be moved with its state), its store URL and whether plain HTTP is allowed; cache and recovery data also live in `.mersync`. A package must not overlap the directory's state.
 
-Print concise human-readable text by default; `--json` prints machine-readable JSON for appliance integration.
+Print concise human-readable text by default; `--json` prints machine-readable JSON for appliance integration. Every command accepts `--quiet` (errors only) and `--debug[=LEVEL]` (traces on stderr; `debug` lists each HTTP request or store read with range, status, size and kind, `trace` adds object lookups and per-file decisions).
 
 ## 13. Performance and observability
 

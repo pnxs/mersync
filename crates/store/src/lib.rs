@@ -127,6 +127,23 @@ pub fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     }
     Ok(b)
 }
+/// A root a client cache keeps metadata for; each role holds at most one snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Root {
+    /// The snapshot installed in the directory.
+    Installed,
+    /// The target of the latest export, the baseline of the next one.
+    Exported,
+}
+impl Root {
+    pub const ALL: [Root; 2] = [Root::Installed, Root::Exported];
+    fn kind(self) -> &'static str {
+        match self {
+            Root::Installed => "installed",
+            Root::Exported => "exported",
+        }
+    }
+}
 /// How a writer checks an object that already exists under the same ID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Verify {
@@ -273,13 +290,18 @@ impl Store {
         }
         Ok(())
     }
-    /// Protect a root from GC. A store retains content; a metadata cache only metadata.
+    /// Protect a published root and its content from store GC.
     pub fn retain(&self, id: Id) -> Result<()> {
-        self.flush_publication()?;
         if self.db.is_some() {
-            return self.db_ref("retained", id, true);
+            return Err(invalid("a metadata cache keeps roots with set_root"));
         }
+        self.flush_publication()?;
         write_ref(&self.root.join("private/retained").join(id.to_string()), id)
+    }
+    /// Make `id` the only snapshot a metadata cache keeps for `root`; the previous one
+    /// becomes collectable.
+    pub fn set_root(&self, root: Root, id: Id) -> Result<()> {
+        self.replace_refs(root.kind(), id)
     }
     pub fn publish_ref(&self, id: Id) -> Result<()> {
         self.retain(id)?;
@@ -288,7 +310,11 @@ impl Store {
     /// Roots protected by `retain` on a store.
     pub fn retained(&self) -> Result<Vec<Id>> {
         if self.db.is_some() {
-            return self.metadata_refs("retained");
+            let mut roots = vec![];
+            for root in Root::ALL {
+                roots.extend(self.metadata_refs(root.kind())?);
+            }
+            return Ok(roots);
         }
         let dir = self.root.join("private/retained");
         if !dir.exists() {

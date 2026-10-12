@@ -5,7 +5,7 @@ pub mod tree;
 pub use config::{CONFIG, Config};
 use mersync_core::{Id, Kind, MAX_DEPTH, Metadata, Object, OrInvalid, Result, invalid};
 use mersync_store::{
-    atomic_write, bounded_read, ensure_dir, lock, open_nofollow, remove_if_present, sync_dir,
+    Root, atomic_write, bounded_read, ensure_dir, lock, open_nofollow, remove_if_present, sync_dir,
     sync_filesystem, unique, write_ref,
 };
 use mersync_transport::Source;
@@ -94,7 +94,7 @@ pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<
 }
 /// Check type, length and selected metadata; with `content`, also the digest and manifest.
 fn check_file(source: &mut dyn Source, id: Id, path: &Path, content: bool) -> Result<()> {
-    let (size, digest, tree, metadata) = file_object(source, id)?;
+    let (size, digest, _, metadata) = file_object(source, id)?;
     let m = fs::symlink_metadata(path)?;
     if !m.is_file() || m.len() != size {
         return Err(invalid(format!(
@@ -122,14 +122,9 @@ fn check_file(source: &mut dyn Source, id: Id, path: &Path, content: bool) -> Re
         }
         h.update(&buf[..n]);
     }
+    // The digest proves the content; chunk lists are not kept between syncs.
     if Id(*h.finalize().as_bytes()) != digest {
         return Err(invalid(format!("file digest mismatch: {}", path.display())));
-    }
-    if let Some(root) = tree {
-        let (n, _) = tree::chunks(source, root, |_, _, _| Ok(()))?;
-        if n != size {
-            return Err(invalid("chunk manifest size mismatch"));
-        }
     }
     Ok(())
 }
@@ -329,8 +324,8 @@ pub fn export_incremental(
     tree::snapshot(source, to)?;
     let version = tree::REPORT_VERSION;
     tree::validate_hardlink_groups(source, to)?;
-    source.retain(from)?;
-    source.retain(to)?;
+    // The target becomes the baseline of the next export.
+    source.keep_root(Root::Exported, to)?;
     if output.exists() {
         return verify_package(source, from, to, &output, rel);
     }
@@ -386,6 +381,7 @@ pub fn export_incremental(
                                     &installed.join(&c.path),
                                     &path,
                                 )?
+                                .0
                             } else {
                                 materialize_file(
                                     source,
@@ -564,7 +560,7 @@ fn count_files(source: &mut dyn Source, id: Id, depth: usize) -> Result<u64> {
     if depth > MAX_DEPTH {
         return Err(invalid("tree depth limit"));
     }
-    let mut d = Directory::new(source, id)?;
+    let mut d = Directory::open(source, id, false)?;
     let mut n = 0u64;
     while let Some(e) = d.next(source)? {
         let add = match e.kind {

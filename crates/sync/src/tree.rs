@@ -33,10 +33,16 @@ struct Frame {
 pub struct Directory {
     frames: Vec<Frame>,
     last: Option<String>,
+    prefetch: bool,
     pub metadata: Metadata,
 }
 impl Directory {
     pub fn new(source: &mut dyn Source, id: Id) -> Result<Self> {
+        Self::open(source, id, true)
+    }
+    /// Like `new`; `prefetch` lets the source fetch the children of each page together,
+    /// which only helps callers that read most of them.
+    pub fn open(source: &mut dyn Source, id: Id, prefetch: bool) -> Result<Self> {
         let mut frames = vec![];
         let metadata = match source.object(id)? {
             Object::Directory {
@@ -44,7 +50,9 @@ impl Directory {
                 entries,
                 pages,
             } => {
-                prefetch(source, &entries, &pages);
+                if prefetch {
+                    self::prefetch(source, &entries, &pages);
+                }
                 frames.push(Frame {
                     id,
                     entries: entries.into(),
@@ -57,6 +65,7 @@ impl Directory {
         Ok(Self {
             frames: std::mem::take(&mut frames),
             last: None,
+            prefetch,
             metadata,
         })
     }
@@ -85,7 +94,9 @@ impl Directory {
                         if metadata != Metadata::default() {
                             return Err(invalid("page metadata must be neutral"));
                         }
-                        prefetch(source, &entries, &pages);
+                        if self.prefetch {
+                            prefetch(source, &entries, &pages);
+                        }
                         self.frames.push(Frame {
                             id,
                             entries: entries.into(),

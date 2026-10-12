@@ -67,6 +67,28 @@ fn publish_diff_inspect_gc_and_help_print_text() {
     assert_eq!(json(cwd, &["gc", "repo"])["dry_run"], true);
     assert!(mersync(cwd, &["gc", "repo", "--apply"]).starts_with("Removed "));
     assert_eq!(mersync(cwd, &["gc", "repo"]), "Nothing to remove.\n");
+    let tree = mersync(cwd, &["tree", "--store", "repo", "--snapshot", &b]);
+    assert!(
+        tree.starts_with(&format!("snapshot {}", &b[..12])),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("0 directories, 1 file") && !tree.contains("file "),
+        "{tree}"
+    );
+    let files = mersync(cwd, &["tree", "--store", "repo", "--files"]);
+    assert!(
+        files.contains("file  file ") && !files.contains("chunk "),
+        "{files}"
+    );
+    let file = mersync(cwd, &["tree", "--store", "repo", "--full-hashes", "file"]);
+    assert!(
+        file.starts_with("file  file ") && file.contains("chunk "),
+        "{file}"
+    );
+    assert!(file.contains("1 B at 0"), "{file}");
+    assert!(fails(cwd, &["tree", "--store", "repo", "missing"]).contains("is not in snapshot"));
+    assert_eq!(json(cwd, &["tree", "--store", "repo"])["kind"], "snapshot");
     let help = mersync(cwd, &["--help"]);
     for command in ["clone", "sync", "export", "publish", "inspect"] {
         assert!(help.contains(command), "{help}");
@@ -104,6 +126,39 @@ fn clone_preserves_hardlinks_without_linking_identical_independent_files() {
             output.canonicalize().unwrap().display()
         )
     );
+}
+
+#[test]
+fn quiet_prints_nothing_and_debug_traces_store_reads() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    fs::create_dir(cwd.join("source")).unwrap();
+    fs::write(cwd.join("source/file"), b"payload").unwrap();
+    assert_eq!(mersync(cwd, &["-q", "publish", "source", "repo"]), "");
+    let out = Command::new(env!("CARGO_BIN_EXE_mersync"))
+        .current_dir(cwd)
+        .args(["--debug", "clone", &file_url(&cwd.join("repo")), "data"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let traces = String::from_utf8(out.stderr).unwrap();
+    assert!(traces.contains("v2/refs/latest [whole file]"), "{traces}");
+    assert!(
+        traces.contains("(chunks)") && traces.contains("bytes="),
+        "{traces}"
+    );
+    assert!(
+        !traces.contains("\u{1b}["),
+        "no colours when stderr is not a terminal"
+    );
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .starts_with("Installed ")
+    );
+    assert_eq!(mersync(&cwd.join("data"), &["--quiet", "sync"]), "");
+    assert!(fails(cwd, &["--quiet", "--json", "-C", "data", "status"]).contains("cannot be used"));
+    assert!(fails(cwd, &["--debug=loud", "-C", "data", "status"]).contains("loud"));
 }
 
 #[test]
@@ -152,6 +207,10 @@ fn clone_then_sync_update_rollback_and_export() {
     assert_eq!(fs::read(output.join("hello")).unwrap(), b"new");
     assert!(!output.join("removed").exists());
     mersync(&output, &["verify"]);
+    // Inside a directory, `tree` shows the installed snapshot.
+    assert!(mersync(&output, &["tree"]).starts_with(&format!("snapshot {}", &to[..12])));
+    let big_chunks = mersync(&output, &["tree", "big"]);
+    assert!(big_chunks.starts_with("big  file ") && big_chunks.contains(" at 0"));
     assert!(mersync(&output, &["sync", "--target", &to]).contains("is up to date"));
     mersync(&output, &["sync", "--target", &from]);
     assert_eq!(fs::read(output.join("hello")).unwrap(), b"old");
@@ -174,6 +233,8 @@ fn clone_then_sync_update_rollback_and_export() {
         .collect()
     );
     let cache = mersync_store::Store::metadata(output.join(".mersync")).unwrap();
+    // Only the installed snapshot is kept, not every snapshot synced before.
+    assert_eq!(cache.retained().unwrap(), vec![from.parse().unwrap()]);
     let metadata_bytes: u64 = cache
         .metadata_objects()
         .unwrap()

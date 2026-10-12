@@ -5,10 +5,11 @@ use mersync_sync::{Config, tree::Operation};
 use mersync_transport::{Metrics, Source, UrlSource, check_url};
 use serde_json::json;
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
+use tracing_subscriber::{EnvFilter, filter::LevelFilter, fmt::time::uptime};
 
 #[derive(Parser)]
 #[command(
@@ -20,6 +21,21 @@ struct Cli {
     /// Print machine-readable JSON instead of text.
     #[arg(long, global = true)]
     json: bool,
+    /// Print nothing except errors.
+    #[arg(short, long, global = true, conflicts_with = "json")]
+    quiet: bool,
+    /// Print diagnostic traces to stderr: error, warn, info, debug (default) or
+    /// trace. `debug` shows every HTTP request or store read; `trace` also shows
+    /// each object lookup and file decision.
+    #[arg(
+        long,
+        global = true,
+        value_name = "LEVEL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "debug"
+    )]
+    debug: Option<LevelFilter>,
     /// Run as if started in this directory.
     #[arg(short = 'C', global = true, value_name = "DIR")]
     dir: Option<PathBuf>,
@@ -107,6 +123,33 @@ enum Command {
     },
     /// Show a metadata object of a store.
     Inspect { store: PathBuf, hash: Id },
+    /// Show a snapshot's Merkle tree: directories by default, or one file or directory.
+    Tree {
+        /// File or directory to show [default: the whole tree]. Inside a mersync
+        /// directory it is relative to the current directory; with --store, to the root.
+        path: Option<PathBuf>,
+        /// Snapshot hash [default: the installed snapshot, or the store's latest].
+        #[arg(long)]
+        snapshot: Option<Id>,
+        /// Read a store directory instead of the current mersync directory's store.
+        #[arg(long)]
+        store: Option<PathBuf>,
+        /// Also list files.
+        #[arg(long)]
+        files: bool,
+        /// Show the full Merkle structure: files and directory pages.
+        #[arg(long)]
+        all: bool,
+        /// Show files with their chunk lists and chunks (may download chunk lists).
+        #[arg(long)]
+        chunks: bool,
+        /// Print full 64-character hashes instead of 12-character prefixes.
+        #[arg(long)]
+        full_hashes: bool,
+        /// Show at most this many directory levels.
+        #[arg(long)]
+        depth: Option<usize>,
+    },
 }
 
 /// A mersync directory: the synced tree, its `.mersync` state and configuration.
@@ -195,7 +238,11 @@ fn seconds(started: Instant) -> String {
     format!("{:.2} s", started.elapsed().as_secs_f64())
 }
 fn plural(n: u64, word: &str) -> String {
-    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+    match (n, word.strip_suffix('y')) {
+        (1, _) => format!("{n} {word}"),
+        (_, Some(stem)) => format!("{n} {stem}ies"),
+        (_, None) => format!("{n} {word}s"),
+    }
 }
 /// One line describing network use; local file:// stores make no requests.
 fn transfer(m: &Metrics) -> String {
@@ -213,10 +260,14 @@ fn transfer(m: &Metrics) -> String {
 
 struct Output {
     json: bool,
+    quiet: bool,
 }
 impl Output {
-    /// Print `value` as JSON, or the text produced by `text`.
+    /// Print `value` as JSON, or the text produced by `text` (nothing when quiet).
     fn emit(&self, value: serde_json::Value, text: impl FnOnce() -> String) -> Result<()> {
+        if self.quiet {
+            return Ok(());
+        }
         let mut out = io::stdout().lock();
         if self.json {
             serde_json::to_writer(&mut out, &value).or_invalid()?;
@@ -270,12 +321,13 @@ fn print_diff(out: &Output, store: &mut Store, from: Id, to: Id) -> Result<()> {
     }
     let mut count = 0u64;
     mersync_sync::tree::diff(store, from, to, |c| {
+        // Quiet still walks both trees so problems surface as errors.
         if out.json {
             if count > 0 {
                 write!(w, ",")?;
             }
             serde_json::to_writer(&mut w, &c).or_invalid()?;
-        } else {
+        } else if !out.quiet {
             let mark = match c.operation {
                 Operation::Add => '+',
                 Operation::Update => '~',
@@ -290,7 +342,7 @@ fn print_diff(out: &Output, store: &mut Store, from: Id, to: Id) -> Result<()> {
     })?;
     if out.json {
         writeln!(w, "]}}")?;
-    } else {
+    } else if !out.quiet {
         writeln!(w, "{}", plural(count, "change"))?;
     }
     Ok(())
@@ -378,9 +430,312 @@ fn describe(object: &Object) -> String {
     s
 }
 
+/// One node of the Merkle tree as printed by `tree`.
+struct Node {
+    /// Entry name within its directory (absent for pages and chunk nodes).
+    name: Option<String>,
+    kind: &'static str,
+    id: Id,
+    detail: String,
+    children: Vec<Node>,
+}
+struct TreeOptions {
+    /// List files, not only directories.
+    files: bool,
+    /// Show directory pages as nodes (the raw Merkle structure).
+    pages: bool,
+    /// Show chunk lists and chunks below files.
+    chunks: bool,
+    full_hashes: bool,
+    depth: Option<usize>,
+}
+impl TreeOptions {
+    fn hash(&self, id: &Id) -> String {
+        let h = id.to_string();
+        if self.full_hashes {
+            h
+        } else {
+            h[..12].to_owned()
+        }
+    }
+}
+fn leaf(name: Option<String>, kind: &'static str, id: Id, detail: String) -> Node {
+    Node {
+        name,
+        kind,
+        id,
+        detail,
+        children: vec![],
+    }
+}
+fn snapshot_node(source: &mut dyn Source, id: Id, below: Node) -> Result<Node> {
+    let Object::Snapshot {
+        params, hardlinks, ..
+    } = source.object(id)?
+    else {
+        return Err(invalid("expected Snapshot"));
+    };
+    let mut node = leaf(
+        None,
+        "snapshot",
+        id,
+        format!(
+            "chunks {}-{}, mask {} bits{}",
+            bytes(params.min),
+            bytes(params.max),
+            params.mask_bits,
+            if hardlinks { ", hardlinks" } else { "" }
+        ),
+    );
+    node.children.push(below);
+    Ok(node)
+}
+/// A directory: its subdirectories (and files if requested), or with `pages` its raw
+/// page objects. `level` counts directory levels below the shown root.
+fn dir_node(
+    source: &mut dyn Source,
+    id: Id,
+    name: Option<String>,
+    level: usize,
+    opt: &TreeOptions,
+) -> Result<Node> {
+    let expand = opt.depth.is_none_or(|d| level < d);
+    if opt.pages {
+        let Object::Directory { entries, pages, .. } = source.object(id)? else {
+            return Err(invalid("expected Directory"));
+        };
+        let kind = if name.is_some() { "dir" } else { "page" };
+        let detail = if pages.is_empty() {
+            plural(entries.len() as u64, "entry")
+        } else {
+            plural(pages.len() as u64, "page")
+        };
+        let mut node = leaf(name, kind, id, detail);
+        if expand {
+            for page in pages {
+                node.children
+                    .push(dir_node(source, page, None, level, opt)?);
+            }
+            for e in entries {
+                node.children.push(entry_node(source, e, level, opt)?);
+            }
+        }
+        return Ok(node);
+    }
+    // Prefetching would fetch file objects that a directories-only view never shows.
+    let mut dir = mersync_sync::tree::Directory::open(source, id, opt.files)?;
+    let (mut files, mut dirs, mut children) = (0u64, 0u64, vec![]);
+    while let Some(e) = dir.next(source)? {
+        match e.kind {
+            Kind::Directory => dirs += 1,
+            Kind::File => files += 1,
+        }
+        if expand && (e.kind == Kind::Directory || opt.files) {
+            children.push(entry_node(source, e, level, opt)?);
+        }
+    }
+    let mut node = leaf(
+        name,
+        "dir",
+        id,
+        format!("{}, {}", plural(dirs, "directory"), plural(files, "file")),
+    );
+    node.children = children;
+    Ok(node)
+}
+fn entry_node(
+    source: &mut dyn Source,
+    e: mersync_core::Entry,
+    level: usize,
+    opt: &TreeOptions,
+) -> Result<Node> {
+    let mut node = match e.kind {
+        Kind::Directory => dir_node(source, e.id, Some(e.name), level + 1, opt)?,
+        Kind::File => file_node(source, e.id, Some(e.name), opt.chunks, opt)?,
+    };
+    if let Some(anchor) = e.hardlink {
+        node.detail += &format!(", linked to {anchor}");
+    }
+    Ok(node)
+}
+fn file_node(
+    source: &mut dyn Source,
+    id: Id,
+    name: Option<String>,
+    chunks: bool,
+    opt: &TreeOptions,
+) -> Result<Node> {
+    let Object::File {
+        size, digest, tree, ..
+    } = source.object(id)?
+    else {
+        return Err(invalid("expected File"));
+    };
+    let mut node = leaf(name, "file", id, bytes(size));
+    if chunks {
+        node.detail += &format!(", digest {}", opt.hash(&digest));
+        if let Some(tree) = tree {
+            node.children.push(chunk_node(source, tree, &mut 0)?);
+        }
+    }
+    Ok(node)
+}
+/// A chunk list node; `offset` tracks each chunk's byte position in the file.
+fn chunk_node(source: &mut dyn Source, id: Id, offset: &mut u64) -> Result<Node> {
+    let Object::ChunkListNode { leaves, branches } = source.object(id)? else {
+        return Err(invalid("expected chunk list"));
+    };
+    let mut node = leaf(
+        None,
+        "chunks",
+        id,
+        plural((leaves.len() + branches.len()) as u64, "entry"),
+    );
+    for b in branches {
+        node.children.push(chunk_node(source, b.id, offset)?);
+    }
+    for c in leaves {
+        let detail = format!("{} at {offset}", bytes(c.length));
+        *offset += c.length;
+        node.children.push(leaf(None, "chunk", c.id, detail));
+    }
+    Ok(node)
+}
+/// `path` given on the command line, as a path relative to the tree root: relative
+/// paths start at the current directory's position inside the tree.
+fn path_in_tree(output: &Path, cwd: &Path, path: &Path) -> Result<PathBuf> {
+    let outside = || {
+        invalid(format!(
+            "{} is outside {}",
+            path.display(),
+            output.display()
+        ))
+    };
+    let start = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        cwd.canonicalize()?
+            .strip_prefix(output)
+            .map_err(|_| outside())?
+            .to_owned()
+    };
+    let path = if path.is_absolute() {
+        path.strip_prefix(output).map_err(|_| outside())?
+    } else {
+        path
+    };
+    let mut parts: Vec<std::ffi::OsString> = start.iter().map(Into::into).collect();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part.into()),
+            std::path::Component::ParentDir => {
+                parts.pop().ok_or_else(outside)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(parts.iter().collect())
+}
+/// Show `path` (relative to the snapshot root) of snapshot `id`.
+fn tree_of(source: &mut dyn Source, id: Id, path: &Path, opt: &TreeOptions) -> Result<Node> {
+    let (mut node_id, _) = mersync_sync::tree::snapshot(source, id)?;
+    let mut kind = Kind::Directory;
+    let mut name = "/".to_owned();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                let part = part.to_str().ok_or_else(|| invalid("non-UTF-8 path"))?;
+                if kind != Kind::Directory {
+                    return Err(invalid(format!("{name} is not a directory")));
+                }
+                let mut dir = mersync_sync::tree::Directory::new(source, node_id)?;
+                let mut found = None;
+                while let Some(e) = dir.next(source)? {
+                    if e.name == part {
+                        found = Some(e);
+                        break;
+                    }
+                }
+                let e = found.ok_or_else(|| {
+                    invalid(format!("{} is not in snapshot {id}", path.display()))
+                })?;
+                (node_id, kind, name) = (e.id, e.kind, e.name);
+            }
+            std::path::Component::CurDir | std::path::Component::RootDir => {}
+            _ => return Err(invalid(format!("unsupported path {}", path.display()))),
+        }
+    }
+    match kind {
+        // A single file is shown with its chunks.
+        Kind::File => file_node(source, node_id, Some(path.display().to_string()), true, opt),
+        Kind::Directory
+            if path
+                .components()
+                .all(|c| !matches!(c, std::path::Component::Normal(_))) =>
+        {
+            let root = dir_node(source, node_id, Some(name), 0, opt)?;
+            snapshot_node(source, id, root)
+        }
+        Kind::Directory => dir_node(source, node_id, Some(path.display().to_string()), 0, opt),
+    }
+}
+fn render_tree(
+    node: &Node,
+    prefix: &str,
+    last: bool,
+    top: bool,
+    opt: &TreeOptions,
+    out: &mut String,
+) {
+    let branch = if top {
+        ""
+    } else if last {
+        "└── "
+    } else {
+        "├── "
+    };
+    let name = node
+        .name
+        .as_deref()
+        .map_or(String::new(), |n| format!("{n}  "));
+    out.push_str(&format!(
+        "{prefix}{branch}{name}{} {}  {}\n",
+        node.kind,
+        opt.hash(&node.id),
+        node.detail
+    ));
+    let prefix = if top {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}{}", if last { "    " } else { "│   " })
+    };
+    for (i, child) in node.children.iter().enumerate() {
+        render_tree(
+            child,
+            &prefix,
+            i + 1 == node.children.len(),
+            false,
+            opt,
+            out,
+        );
+    }
+}
+fn tree_json(node: &Node) -> serde_json::Value {
+    json!({
+        "name": node.name,
+        "kind": node.kind,
+        "id": node.id,
+        "detail": node.detail,
+        "children": node.children.iter().map(tree_json).collect::<Vec<_>>(),
+    })
+}
+
 fn run(cli: Cli) -> Result<()> {
     let started = Instant::now();
-    let out = Output { json: cli.json };
+    let out = Output {
+        json: cli.json,
+        quiet: cli.quiet,
+    };
     let cwd = match cli.dir {
         Some(dir) => dir,
         None => std::env::current_dir()?,
@@ -572,6 +927,52 @@ fn run(cli: Cli) -> Result<()> {
                 }
             })
         }
+        Command::Tree {
+            path,
+            snapshot,
+            store,
+            files,
+            all,
+            chunks,
+            full_hashes,
+            depth,
+        } => {
+            let opt = TreeOptions {
+                files: files || all || chunks,
+                pages: all,
+                chunks,
+                full_hashes,
+                depth,
+            };
+            let path = path.unwrap_or_default();
+            let root = match store {
+                Some(store) => {
+                    let mut store = Store::new(here(store))?;
+                    let _guard = store.writer_lock()?;
+                    let id = match snapshot {
+                        Some(id) => id,
+                        None => store.latest()?,
+                    };
+                    tree_of(&mut store, id, &path, &opt)?
+                }
+                None => {
+                    let dir = Workdir::find(&cwd)?;
+                    let path = path_in_tree(&dir.output, &cwd, &path)?;
+                    let mut source = dir.source()?;
+                    let _guard = source.cache.writer_lock()?;
+                    let id = match snapshot.or(mersync_sync::active_root(&dir.output)?) {
+                        Some(id) => id,
+                        None => source.latest()?,
+                    };
+                    tree_of(&mut source, id, &path, &opt)?
+                }
+            };
+            out.emit(tree_json(&root), || {
+                let mut s = String::new();
+                render_tree(&root, "", true, true, &opt, &mut s);
+                s
+            })
+        }
         Command::Inspect { store, hash } => {
             let store = Store::new(here(store))?;
             let _guard = store.writer_lock()?;
@@ -582,12 +983,37 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
 }
-fn main() {
+/// Traces go to stderr. `--debug` applies to mersync's own crates only, keeping HTTP
+/// library internals out; without it, warnings are shown unless `--quiet` is given
+/// (`RUST_LOG` can still select anything).
+fn init_tracing(debug: Option<LevelFilter>, quiet: bool) {
+    let filter = match debug {
+        Some(level) => EnvFilter::new(
+            [
+                "cli",
+                "core",
+                "chunker",
+                "store",
+                "publisher",
+                "transport",
+                "sync",
+            ]
+            .iter()
+            .fold("warn".to_owned(), |f, c| format!("{f},mersync_{c}={level}")),
+        ),
+        None => EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new(if quiet { "error" } else { "warn" })),
+    };
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(filter)
+        .with_timer(uptime())
+        .with_ansi(io::stderr().is_terminal())
         .with_writer(io::stderr)
         .try_init();
+}
+fn main() {
     let cli = Cli::parse();
+    init_tracing(cli.debug, cli.quiet);
     let json = cli.json;
     if let Err(e) = run(cli) {
         if json {
