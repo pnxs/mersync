@@ -18,6 +18,8 @@ pub struct Config {
     pub allow_http: bool,
 }
 impl Config {
+    /// Load the state configuration, returning `None` when its file is absent.
+    /// Reject files larger than 64 KiB or invalid JSON.
     pub fn load(state: &Path) -> Result<Option<Self>> {
         let path = state.join(CONFIG);
         if !path.exists() {
@@ -27,6 +29,7 @@ impl Config {
             .or_invalid()
             .map(Some)
     }
+    /// Atomically save this configuration as formatted JSON in the state directory.
     pub fn save(&self, state: &Path) -> Result<()> {
         atomic_write(
             &state.join(CONFIG),
@@ -74,6 +77,7 @@ fn relative(from: &Path, to: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Check relative paths for parent, child, unrelated, and identical directories.
     #[test]
     fn relative_paths() {
         let r = |a: &str, b: &str| relative(Path::new(a), Path::new(b));

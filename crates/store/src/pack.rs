@@ -38,6 +38,7 @@ pub const MAX_INDEX_LIST_BYTES: usize = 65 * (1 << 20);
 /// downloads each location only a few times however many publications it skips.
 const SMALL_INDEX: u64 = 1 << 16;
 const MERGE_INDEXES: usize = 8;
+/// Assign an index entry count to a merge tier, treating an empty index as one entry.
 fn tier(entries: u64) -> u32 {
     entries.max(1).ilog(MERGE_INDEXES as u64)
 }
@@ -59,16 +60,21 @@ pub struct PackIndex {
     pub entries: Vec<(Id, Location)>,
 }
 
+/// Return the local path of a named pack or index with the supplied extension.
 pub fn pack_path(root: &Path, name: Id, ext: &str) -> PathBuf {
     root.join("v2/packs").join(format!("{name}.{ext}"))
 }
+/// Return the relative v2 URL of a named pack or index with the supplied extension.
 pub fn pack_url(name: Id, ext: &str) -> String {
     format!("v2/packs/{name}.{ext}")
 }
+/// Hash encoded index bytes using the pack-index domain.
 pub fn index_id(bytes: &[u8]) -> Id {
     mersync_core::hash("pack-index", bytes)
 }
 
+/// Encode an index in the v2 binary format.
+///
 /// `magic | pack count u32 | (pack id, pack length u64)* | entry count u64 |
 /// (object id, pack ordinal u32, offset u64, length u32)*`, big-endian. Packs and
 /// entries are strictly sorted by ID; the file is named by `index_id` of its bytes.
@@ -147,11 +153,13 @@ pub fn parse_index(b: &[u8], name: Id) -> Result<PackIndex> {
     }
     Ok(PackIndex { packs, entries })
 }
+/// Encode sorted index IDs as lowercase hashes, each followed by a newline.
 pub fn encode_list(ids: &BTreeSet<Id>) -> Vec<u8> {
     ids.iter()
         .flat_map(|p| format!("{p}\n").into_bytes())
         .collect()
 }
+/// Parse an index list, rejecting malformed references, duplicates, and unsorted IDs.
 pub fn parse_list(b: &[u8]) -> Result<BTreeSet<Id>> {
     if !b.len().is_multiple_of(65) {
         return Err(invalid("invalid index list"));
@@ -174,9 +182,11 @@ pub(super) struct Index {
     db: Mutex<Connection>,
 }
 type Row = (Vec<u8>, u64, u32);
+/// Read pack ID bytes, offset, and length from three consecutive database columns.
 fn location(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Row> {
     Ok((row.get(at)?, row.get(at + 1)?, row.get(at + 2)?))
 }
+/// Convert a database location tuple, validating the pack ID length.
 fn to_location((pack, offset, length): Row) -> Result<Location> {
     Ok(Location {
         pack: blob_id(pack)?,
@@ -185,6 +195,8 @@ fn to_location((pack, offset, length): Row) -> Result<Location> {
     })
 }
 impl Index {
+    /// Open or create the derived publisher lookup database without rebuilding it.
+    /// Refreshing its contents requires the store writer lock.
     pub(super) fn open(root: &Path) -> Result<Arc<Self>> {
         let db = Connection::open_with_flags(
             root.join("private/index.db"),
@@ -205,10 +217,12 @@ impl Index {
         // GC rewrites locations while holding it.
         Ok(Arc::new(Self { db: Mutex::new(db) }))
     }
+    /// Lock the publisher lookup database, returning an error if the mutex is poisoned.
     fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.db.lock().map_err(|_| invalid("pack index poisoned"))
     }
     /// Rebuild when the indexed files differ from the published list.
+    /// The caller must hold the store writer lock.
     pub(super) fn refresh(&self, root: &Path) -> Result<()> {
         let list = read_list(root)?;
         let indexed = {
@@ -244,6 +258,7 @@ impl Index {
             .map_err(sql)?;
         Ok(())
     }
+    /// Look up an object's published pack location, or return `None` if it is not indexed.
     pub(super) fn get(&self, id: Id) -> Result<Option<Location>> {
         self.conn()?
             .query_row(
@@ -256,6 +271,7 @@ impl Index {
             .map(to_location)
             .transpose()
     }
+    /// List published index IDs and entry counts below the small-index merge threshold.
     fn small(&self) -> Result<Vec<(Id, u64)>> {
         let c = self.conn()?;
         let mut stmt = c
@@ -294,6 +310,7 @@ impl Index {
         }
         tx.commit().map_err(sql)
     }
+    /// List distinct pack IDs referenced by the lookup table in ID order.
     fn packs(&self) -> Result<Vec<Id>> {
         let c = self.conn()?;
         let mut stmt = c
@@ -304,6 +321,7 @@ impl Index {
             .map(|r| blob_id(r.map_err(sql)?))
             .collect()
     }
+    /// Run a parameterized query yielding object IDs and validated pack locations.
     fn query(&self, sql_text: &str, args: impl rusqlite::Params) -> Result<Vec<(Id, Location)>> {
         let c = self.conn()?;
         let mut stmt = c.prepare(sql_text).map_err(sql)?;
@@ -315,12 +333,14 @@ impl Index {
             })
             .collect()
     }
+    /// List indexed objects in a pack ordered by byte offset.
     fn in_pack(&self, pack: Id) -> Result<Vec<(Id, Location)>> {
         self.query(
             "SELECT id, pack, offset, length FROM objects WHERE pack=?1 ORDER BY offset",
             [&pack.0[..]],
         )
     }
+    /// Delete lookup rows for a pack without removing the pack file itself.
     fn remove_pack(&self, pack: Id) -> Result<()> {
         self.conn()?
             .execute("DELETE FROM objects WHERE pack=?1", params![&pack.0[..]])
@@ -388,9 +408,11 @@ fn split_by_packs(
     out.retain(|i| !i.entries.is_empty());
     out
 }
+/// Read and parse the published index list within its byte size limit.
 pub(super) fn read_list(root: &Path) -> Result<BTreeSet<Id>> {
     parse_list(&bounded_read(&root.join(INDEX_LIST), MAX_INDEX_LIST_BYTES)?)
 }
+/// Read a bounded index file and validate its encoding and content-derived name.
 pub(super) fn read_index(root: &Path, name: Id) -> Result<PackIndex> {
     parse_index(
         &bounded_read(&pack_path(root, name, "idx"), MAX_INDEX_BYTES)?,
@@ -419,11 +441,13 @@ pub(super) struct Writer {
     entries: BTreeMap<Id, (u64, u32)>,
 }
 impl Drop for Writer {
+    /// Attempt to remove the temporary pack file, ignoring cleanup errors.
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.temp);
     }
 }
 impl Writer {
+    /// Create an empty temporary pack in the store's private temporary directory.
     pub(super) fn new(root: &Path) -> Result<Self> {
         let temp = root.join("private/tmp").join(format!("{}.pack", unique()));
         let file = OpenOptions::new()
@@ -439,10 +463,13 @@ impl Writer {
             entries: BTreeMap::new(),
         })
     }
+    /// Check whether adding `next` bytes would exceed a nonempty pack's byte or object bound.
     fn full(&self, next: usize) -> bool {
         !self.entries.is_empty()
             && (self.len + next as u64 > MAX_PACK_BYTES || self.entries.len() >= MAX_PACK_OBJECTS)
     }
+    /// Append bytes and record their offset under `id`, updating the pack hash and length.
+    /// The caller is responsible for size limits and duplicate-ID checks.
     fn append(&mut self, id: Id, b: &[u8]) -> Result<()> {
         self.file.write_all_at(b, self.len)?;
         self.hasher.update(b);
@@ -450,9 +477,11 @@ impl Writer {
         self.len += b.len() as u64;
         Ok(())
     }
+    /// Return an object's offset and length in this unpublished pack, if present.
     pub(super) fn get(&self, id: Id) -> Option<(u64, u32)> {
         self.entries.get(&id).copied()
     }
+    /// Read exactly `length` bytes at `offset` from the temporary pack.
     pub(super) fn read(&self, offset: u64, length: u32) -> Result<Vec<u8>> {
         let mut b = vec![0; length as usize];
         self.file.read_exact_at(&mut b, offset)?;
@@ -461,15 +490,23 @@ impl Writer {
 }
 
 impl Store {
+    /// Return the publisher lookup table.
+    ///
+    /// # Panics
+    /// Panics if this store is not a published pack store.
     fn pack_index(&self) -> &Index {
         self.packs.as_ref().expect("v2 store")
     }
+    /// Return the shared publication-batch writer slot, if batching is enabled.
     fn pack_writer(&self) -> Option<&Arc<Mutex<Option<Writer>>>> {
         self.writer.as_ref()
     }
+    /// Look up an object in the published pack index, excluding pending batch entries.
     pub(super) fn pack_locate(&self, id: Id) -> Result<Option<Location>> {
         self.pack_index().get(id)
     }
+    /// Read an object from the pending batch or published packs within `limit` bytes.
+    /// Return `None` if absent; the caller verifies the object digest.
     pub(super) fn pack_read(&self, id: Id, limit: usize) -> Result<Option<Vec<u8>>> {
         if let Some(writer) = self.pack_writer() {
             let w = writer.lock().map_err(|_| invalid("pack writer poisoned"))?;
@@ -489,6 +526,7 @@ impl Store {
         self.read_location(loc).map(Some)
     }
     /// Read a located byte range from a published pack.
+    /// The caller must bound the length and verify the returned object's digest.
     pub fn read_location(&self, loc: Location) -> Result<Vec<u8>> {
         let path = pack_path(&self.root, loc.pack, "pack");
         if !fs::symlink_metadata(&path)?.is_file() {
@@ -498,6 +536,7 @@ impl Store {
         open_nofollow(path)?.read_exact_at(&mut b, loc.offset)?;
         Ok(b)
     }
+    /// Check for an object in the pending batch or published lookup table without reading it.
     pub(super) fn pack_contains(&self, id: Id) -> Result<bool> {
         if let Some(writer) = self.pack_writer()
             && writer
@@ -510,6 +549,8 @@ impl Store {
         }
         Ok(self.pack_locate(id)?.is_some())
     }
+    /// Reuse an existing object after verification, or append new bytes to a pack.
+    /// Publish standalone writes immediately and flush a batch pack when it reaches a bound.
     pub(super) fn pack_put(&self, id: Id, b: &[u8]) -> Result<()> {
         let Some(writer) = self.pack_writer() else {
             // Standalone writes are immediately durable as a one-object pack.
@@ -538,6 +579,7 @@ impl Store {
         }
         guard.as_mut().unwrap().append(id, b)
     }
+    /// Publish the batch's pending pack, if any, and clear its writer slot.
     pub(super) fn flush_pack(&self) -> Result<()> {
         if let Some(writer) = self.pack_writer() {
             let mut guard = writer.lock().map_err(|_| invalid("pack writer poisoned"))?;
@@ -628,9 +670,11 @@ impl Store {
         }
         Ok(())
     }
+    /// Read and validate the published set of index IDs.
     pub fn index_list(&self) -> Result<BTreeSet<Id>> {
         read_list(&self.root)
     }
+    /// Read a published index file and validate its format and digest against `name`.
     pub fn pack_index_file(&self, name: Id) -> Result<PackIndex> {
         read_index(&self.root, name)
     }
@@ -642,6 +686,9 @@ impl Store {
     /// many small packs), then publish a fresh index set. Unreferenced pack and idx
     /// files left by interrupted publications are deleted. The caller must hold the
     /// writer lock.
+    ///
+    /// Return the number of dead indexed objects and their total byte length.
+    /// With `dry_run`, compute these totals without rewriting or deleting pack files.
     pub fn sweep_packs(
         &self,
         live: impl Fn(Id) -> Result<bool>,
@@ -778,6 +825,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Build a snapshot object referring to the supplied test root.
     fn snapshot(root: Id) -> Object {
         Object::Snapshot {
             root,
@@ -785,6 +833,7 @@ mod tests {
             hardlinks: false,
         }
     }
+    /// Count files with the given extension in the store's pack directory.
     fn files(root: &Path, ext: &str) -> usize {
         fs::read_dir(root.join("v2/packs"))
             .unwrap()
@@ -797,6 +846,7 @@ mod tests {
             })
             .count()
     }
+    /// Check batch publication, discarded temporary packs, and reads after lookup reconstruction.
     #[test]
     fn batches_publish_one_durable_pack_and_reads_survive_index_rebuild() {
         let t = tempfile::tempdir().unwrap();
@@ -849,6 +899,7 @@ mod tests {
             0
         );
     }
+    /// Check that merging small indexes preserves the original pack files.
     #[test]
     fn small_indexes_merge_without_copying_packs() {
         let t = tempfile::tempdir().unwrap();
@@ -890,6 +941,7 @@ mod tests {
             assert_eq!(reopened.data(*id, 4).unwrap(), (i as u32).to_le_bytes());
         }
     }
+    /// Check pack-count bounds when indexes are merged or split after rewriting.
     #[test]
     fn merged_and_rewritten_indexes_respect_the_pack_limit() {
         let loc = |pack: u8, offset| Location {
@@ -926,6 +978,7 @@ mod tests {
             entries
         );
     }
+    /// Check that opening a store does not rebuild lookup state under another writer's lock.
     #[test]
     fn opening_never_rebuilds_the_index_while_a_writer_holds_the_lock() {
         let t = tempfile::tempdir().unwrap();
@@ -951,6 +1004,7 @@ mod tests {
         let _guard = other.writer_lock().unwrap();
         assert_eq!(other.data(id, 4).unwrap(), b"kept");
     }
+    /// Check full byte verification and fast length-only checks when reusing objects.
     #[test]
     fn verify_modes_check_existing_objects() {
         let t = tempfile::tempdir().unwrap();
@@ -976,6 +1030,7 @@ mod tests {
         }
         assert!(store.data(id, 7).is_err());
     }
+    /// Check rejection of malformed index data and index lists.
     #[test]
     fn index_and_list_parsers_reject_malformed_input() {
         let pack = Id([7; 32]);
@@ -1026,6 +1081,7 @@ mod tests {
         assert!(parse_list(&reversed).is_err());
         assert!(parse_list(b"not an index list").is_err());
     }
+    /// Check that GC preserves a rewritten pack whose content ID matches an input pack.
     #[test]
     fn sweep_keeps_a_consolidated_pack_identical_to_its_input() {
         let t = tempfile::tempdir().unwrap();
@@ -1045,6 +1101,7 @@ mod tests {
         assert_eq!(store.data(live, 4).unwrap(), b"live");
         assert_eq!(store.object(root).unwrap(), snapshot(live));
     }
+    /// Check GC rewriting of partially live packs and removal of unreferenced files.
     #[test]
     fn sweep_rewrites_partially_dead_packs_and_removes_orphans() {
         let t = tempfile::tempdir().unwrap();

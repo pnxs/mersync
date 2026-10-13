@@ -13,6 +13,8 @@ pub use pack::{
     pack_url, parse_index, parse_list,
 };
 static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a temporary-name suffix from the process ID, timestamp, and process-local counter.
 pub fn unique() -> String {
     format!(
         "{}-{}-{}",
@@ -24,10 +26,12 @@ pub fn unique() -> String {
         SERIAL.fetch_add(1, Ordering::Relaxed)
     )
 }
+/// Sync a directory so changes to its entries are persisted.
 pub fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
 }
+
 /// Flush all dirty data of the filesystem containing `path` with one `syncfs` call.
 /// Cheaper than syncing many files individually; used at commit barriers.
 pub fn sync_filesystem(path: &Path) -> Result<()> {
@@ -39,6 +43,9 @@ pub fn sync_filesystem(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+/// Create missing directories and sync their parent entries.
+/// Reject existing path components that are symlinks or are not directories.
 pub fn ensure_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         ensure_dir(parent)?;
@@ -58,6 +65,7 @@ pub fn ensure_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
 /// Open a file for reading without following a final symlink.
 pub fn open_nofollow(path: impl AsRef<Path>) -> std::io::Result<File> {
     OpenOptions::new()
@@ -65,6 +73,7 @@ pub fn open_nofollow(path: impl AsRef<Path>) -> std::io::Result<File> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
 }
+
 /// Remove a file; returns whether it existed.
 pub fn remove_if_present(path: &Path) -> Result<bool> {
     match fs::remove_file(path) {
@@ -73,10 +82,12 @@ pub fn remove_if_present(path: &Path) -> Result<bool> {
         Err(e) => Err(e.into()),
     }
 }
+
 /// Atomically write a ref file: a lowercase hash and a newline.
 pub fn write_ref(path: &Path, id: Id) -> Result<()> {
     atomic_write(path, format!("{id}\n").as_bytes())
 }
+
 /// Create `path` if needed and lock it exclusively without blocking.
 pub fn lock_file(path: &Path) -> Result<File> {
     let f = OpenOptions::new()
@@ -90,19 +101,27 @@ pub fn lock_file(path: &Path) -> Result<File> {
         .map_err(|e| invalid(format!("lock busy: {}: {e}", path.display())))?;
     Ok(f)
 }
+
 /// Lock the `lock` file inside directory `path`.
 pub fn lock(path: &Path) -> Result<File> {
     ensure_dir(path)?;
     lock_file(&path.join("lock"))
 }
+
+/// Convert a SQLite error into a store error with database context.
 fn sql(e: rusqlite::Error) -> mersync_core::Error {
     invalid(format!("database: {e}"))
 }
+
+/// Decode a database ID blob, rejecting lengths other than 32 bytes.
 fn blob_id(b: Vec<u8>) -> Result<Id> {
     Ok(Id(b
         .try_into()
         .map_err(|_| invalid("invalid database ID"))?))
 }
+
+/// Replace a file atomically using a temporary file in the same directory.
+/// Sync the file before renaming it and the parent directory after the rename.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| invalid("missing parent"))?;
     ensure_dir(parent)?;
@@ -113,6 +132,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&tmp, path)?;
     sync_dir(parent)
 }
+
+/// Read a regular file without following a final symlink.
+/// Return an error if its contents exceed `limit` bytes.
 pub fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
@@ -127,6 +149,7 @@ pub fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     }
     Ok(b)
 }
+
 /// A root a client cache keeps metadata for; each role holds at most one snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Root {
@@ -135,8 +158,10 @@ pub enum Root {
     /// The target of the latest export, the baseline of the next one.
     Exported,
 }
+
 impl Root {
     pub const ALL: [Root; 2] = [Root::Installed, Root::Exported];
+    /// Return the database reference kind used for this cache root role.
     fn kind(self) -> &'static str {
         match self {
             Root::Installed => "installed",
@@ -144,6 +169,7 @@ impl Root {
         }
     }
 }
+
 /// How a writer checks an object that already exists under the same ID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Verify {
@@ -153,6 +179,7 @@ pub enum Verify {
     /// Trust a stored object whose length matches; no read-back.
     Fast,
 }
+
 /// A published pack store (`Store::new`) or a client metadata cache
 /// (`Store::metadata`).
 #[derive(Clone)]
@@ -163,6 +190,7 @@ pub struct Store {
     writer: Option<std::sync::Arc<std::sync::Mutex<Option<pack::Writer>>>>,
     verify: Verify,
 }
+
 impl Store {
     /// Open or create a published pack store.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
@@ -191,14 +219,18 @@ impl Store {
         drop(s.writer_lock());
         Ok(s)
     }
+
     /// Select how existing objects are checked before reuse.
     pub fn with_verify(mut self, verify: Verify) -> Self {
         self.verify = verify;
         self
     }
+
+    /// Return the directory containing published v2 references.
     fn refs(&self) -> PathBuf {
         self.root.join("v2/refs")
     }
+
     /// Compare an existing object of `len` bytes with `b` according to the verify mode.
     fn check_existing(
         &self,
@@ -211,6 +243,7 @@ impl Store {
         }
         Ok(())
     }
+
     /// Location of an object inside a published pack.
     pub fn locate(&self, id: Id) -> Result<Option<Location>> {
         if self.packs.is_none() {
@@ -218,6 +251,9 @@ impl Store {
         }
         self.pack_locate(id)
     }
+
+    /// Read raw object bytes from the active backend, including an unpublished batch.
+    /// Fail if the object is missing or exceeds `limit`; this does not verify its digest.
     pub fn read(&self, id: Id, limit: usize) -> Result<Vec<u8>> {
         if self.db.is_some() {
             return self.db_read(id, limit);
@@ -225,9 +261,14 @@ impl Store {
         self.pack_read(id, limit)?
             .ok_or_else(|| invalid(format!("missing object {id}")))
     }
+
+    /// Read and decode a metadata object, checking its size, encoding, and digest.
     pub fn object(&self, id: Id) -> Result<Object> {
         Object::decode(&self.read(id, MAX_METADATA)?, id)
     }
+
+    /// Read a content chunk and verify its digest and exact expected `length`.
+    /// Reject lengths above the maximum chunk size.
     pub fn data(&self, id: Id, length: u64) -> Result<Vec<u8>> {
         if length > MAX_CHUNK as u64 {
             return Err(invalid("chunk length limit"));
@@ -238,23 +279,32 @@ impl Store {
         }
         Ok(b)
     }
+
+    /// Write object bytes through the active metadata or pack backend.
     fn put(&self, id: Id, b: &[u8]) -> Result<()> {
         if self.db.is_some() {
             return self.db_put(id, b);
         }
         self.pack_put(id, b)
     }
+
+    /// Encode and store a metadata object, returning its content-derived ID.
     pub fn put_object(&self, o: &Object) -> Result<Id> {
         let b = o.encode()?;
         let id = mersync_core::hash(o.tag(), &b);
         self.put(id, &b)?;
         Ok(id)
     }
+
+    /// Validate encoded metadata against `id`, store it, and return the decoded object.
     pub fn import_object(&self, id: Id, b: &[u8]) -> Result<Object> {
         let o = Object::decode(b, id)?;
         self.put(id, b)?;
         Ok(o)
     }
+
+    /// Store a nonempty content chunk and return its content-derived ID.
+    /// Reject metadata-cache backends and chunks larger than the chunk size limit.
     pub fn put_data(&self, b: &[u8]) -> Result<Id> {
         if self.db.is_some() {
             return Err(invalid("metadata database cannot store file contents"));
@@ -266,6 +316,8 @@ impl Store {
         self.put(id, b)?;
         Ok(id)
     }
+
+    /// Read the latest published snapshot ID, failing if the reference is absent or malformed.
     pub fn latest(&self) -> Result<Id> {
         parse_ref(&bounded_read(&self.refs().join("latest"), 65)?)
     }
@@ -280,6 +332,8 @@ impl Store {
         }
         write_ref(&self.root.join("private/pending").join(id.to_string()), id)
     }
+
+    /// Remove a root's pending-download marker, succeeding if it is already absent.
     pub fn clear_pending(&self, id: Id) -> Result<()> {
         if self.db.is_some() {
             return self.db_ref("pending", id, false);
@@ -290,6 +344,7 @@ impl Store {
         }
         Ok(())
     }
+
     /// Protect a published root and its content from store GC.
     pub fn retain(&self, id: Id) -> Result<()> {
         if self.db.is_some() {
@@ -298,16 +353,20 @@ impl Store {
         self.flush_publication()?;
         write_ref(&self.root.join("private/retained").join(id.to_string()), id)
     }
+
     /// Make `id` the only snapshot a metadata cache keeps for `root`; the previous one
     /// becomes collectable.
     pub fn set_root(&self, root: Root, id: Id) -> Result<()> {
         self.replace_refs(root.kind(), id)
     }
+
+    /// Flush pending objects, retain `id`, and atomically publish it as the latest root.
     pub fn publish_ref(&self, id: Id) -> Result<()> {
         self.retain(id)?;
         write_ref(&self.refs().join("latest"), id)
     }
-    /// Roots protected by `retain` on a store.
+
+    /// List roots protected by `retain` on a published store, or by `set_root` in a cache.
     pub fn retained(&self) -> Result<Vec<Id>> {
         if self.db.is_some() {
             let mut roots = vec![];
@@ -324,6 +383,7 @@ impl Store {
             .map(|e| parse_ref(&bounded_read(&e?.path(), 65)?))
             .collect()
     }
+
     /// Whether a download is in progress (see `pending`).
     pub fn has_pending(&self) -> Result<bool> {
         if self.db.is_some() {
@@ -332,6 +392,7 @@ impl Store {
         let dir = self.root.join("private/pending");
         Ok(dir.exists() && fs::read_dir(dir)?.next().is_some())
     }
+
     /// A publication batch: objects are appended to one temporary pack that becomes
     /// durable and reachable when a reference is published (or a pack bound is
     /// reached). The caller must hold the writer lock. Dropping the last handle of an
@@ -344,6 +405,9 @@ impl Store {
         s.writer = Some(std::sync::Arc::new(std::sync::Mutex::new(None)));
         Ok(s)
     }
+
+    /// Make the current batch's pending pack durable and discoverable through its index.
+    /// Do nothing for a metadata cache or when no pack is pending; no snapshot ref is changed.
     pub fn flush_publication(&self) -> Result<()> {
         if self.packs.is_some() {
             self.flush_pack()?;
@@ -351,6 +415,8 @@ impl Store {
         Ok(())
     }
 }
+
+/// Parse exactly one lowercase hexadecimal ID followed by a newline.
 pub fn parse_ref(b: &[u8]) -> Result<Id> {
     if b.len() != 65 || b[64] != b'\n' {
         return Err(invalid("invalid ref: expected lowercase hash and newline"));
@@ -359,12 +425,15 @@ pub fn parse_ref(b: &[u8]) -> Result<Id> {
         .map_err(|_| invalid("invalid ref text"))?
         .parse()
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Return the path of a published pack in a test store.
     fn root_pack(s: &Store, pack: Id) -> PathBuf {
         s.root.join(pack_url(pack, "pack"))
     }
+    /// Check that duplicate writes reuse objects and corrupted bytes fail reads and reuse.
     #[test]
     fn immutable_and_corrupt() {
         let t = tempfile::tempdir().unwrap();
@@ -383,6 +452,7 @@ mod tests {
         assert!(s.data(id, 5).is_err());
         assert!(s.put_data(b"hello").is_err());
     }
+    /// Check exclusive locking and publication of a readable snapshot reference.
     #[test]
     fn locks_and_refs() {
         let t = tempfile::tempdir().unwrap();

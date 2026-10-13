@@ -1,3 +1,4 @@
+use bytesize::ByteSize;
 use clap::{Parser, Subcommand, ValueEnum};
 use mersync_core::{Id, Kind, Object, OrInvalid, Params, Result, invalid};
 use mersync_store::{Store, Verify, ensure_dir, lock};
@@ -7,7 +8,7 @@ use serde_json::json;
 use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tracing_subscriber::{EnvFilter, filter::LevelFilter, fmt::time::uptime};
 
@@ -229,7 +230,7 @@ impl Workdir {
     }
 }
 
-fn resolve(source: &mut UrlSource, target: &str) -> Result<Id> {
+fn resolve_target(source: &mut UrlSource, target: &str) -> Result<Id> {
     if target == "latest" {
         source.latest()
     } else {
@@ -238,22 +239,15 @@ fn resolve(source: &mut UrlSource, target: &str) -> Result<Id> {
 }
 
 fn bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = n as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{n} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    ByteSize(n).display().iec().to_string()
 }
 
-fn seconds(started: Instant) -> String {
-    format!("{:.2} s", started.elapsed().as_secs_f64())
+fn elapsed(started: Instant) -> humantime::FormattedDuration {
+    let duration = started.elapsed();
+    humantime::format_duration(Duration::new(
+        duration.as_secs(),
+        duration.subsec_millis() * 1_000_000,
+    ))
 }
 
 fn plural(n: u64, word: &str) -> String {
@@ -263,6 +257,7 @@ fn plural(n: u64, word: &str) -> String {
         (_, None) => format!("{n} {word}s"),
     }
 }
+
 /// One line describing network use; local file:// stores make no requests.
 fn transfer(m: &Metrics) -> String {
     let total = m.metadata_bytes + m.chunk_bytes + m.prefetch_bytes;
@@ -281,6 +276,7 @@ struct Output {
     json: bool,
     quiet: bool,
 }
+
 impl Output {
     /// Print `value` as JSON, or the text produced by `text` (nothing when quiet).
     fn emit(&self, value: serde_json::Value, text: impl FnOnce() -> String) -> Result<()> {
@@ -301,7 +297,7 @@ impl Output {
 fn sync(out: &Output, dir: &Workdir, target: &str, started: Instant) -> Result<()> {
     let mut source = dir.source()?;
     let _guard = source.cache.writer_lock()?;
-    let target = resolve(&mut source, target)?;
+    let target = resolve_target(&mut source, target)?;
     let result = mersync_sync::sync_snapshot(&mut source, target, &dir.state, &dir.output)?;
     mersync_sync::gc::collect_metadata_locked(&source.cache)?;
     let m = &source.metrics;
@@ -321,7 +317,7 @@ fn sync(out: &Output, dir: &Workdir, target: &str, started: Instant) -> Result<(
                 plural(result.changed_files, "file"),
                 bytes(result.bytes_written),
                 transfer(m),
-                seconds(started),
+                elapsed(started),
             );
             s
         },
@@ -824,7 +820,7 @@ fn run(cli: Cli) -> Result<()> {
             let changes = package.join("changes.json");
             let mut source = dir.source()?;
             let _guard = source.cache.writer_lock()?;
-            let target = resolve(&mut source, &target)?;
+            let target = resolve_target(&mut source, &target)?;
             let result = mersync_sync::export_incremental(
                 &mut source,
                 from,
@@ -845,7 +841,7 @@ fn run(cli: Cli) -> Result<()> {
                         package.display(),
                         changes.display(),
                         transfer(m),
-                        seconds(started),
+                        elapsed(started),
                     )
                 },
             )
@@ -930,7 +926,7 @@ fn run(cli: Cli) -> Result<()> {
                         "Published snapshot {id}\n  from  {}\n  into  {}\n  time  {}\n",
                         source.display(),
                         store_path.display(),
-                        seconds(started)
+                        elapsed(started)
                     )
                 },
             )

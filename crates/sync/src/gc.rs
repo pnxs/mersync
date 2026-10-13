@@ -35,6 +35,8 @@ pub struct GcResult {
 }
 /// Collect objects unreachable from retained roots and `latest` (store) or from
 /// retained roots (metadata cache).
+/// Acquire the writer lock and refuse collection while downloads are pending.
+/// With `dry_run`, report unreachable object and byte counts without deleting them.
 pub fn collect(store: &Store, dry_run: bool) -> Result<GcResult> {
     let _guard = store.writer_lock()?;
     if store.has_pending()? {
@@ -70,6 +72,8 @@ pub fn collect(store: &Store, dry_run: bool) -> Result<GcResult> {
     result
 }
 /// Remove unreachable cached metadata after a sync. The caller holds the cache lock.
+/// Skip collection below the minimum cache size or until the object count has doubled
+/// since the last collection. Reject pending downloads and non-cache backends.
 pub fn collect_metadata_locked(store: &Store) -> Result<GcResult> {
     if !store.is_metadata() {
         return Err(invalid("not a metadata cache"));
@@ -103,6 +107,8 @@ const AFTER_GC: &str = "objects_after_gc";
 /// Caches smaller than this are never worth a collection pass.
 const MIN_OBJECTS: u64 = 1024;
 
+/// Mark cached metadata reachable from `id`, enforcing the traversal depth limit.
+/// Stop at missing objects and file objects; chunk lists are not retained between syncs.
 fn mark_database(
     store: &Store,
     id: Id,
@@ -125,6 +131,8 @@ fn mark_database(
     }
     Ok(())
 }
+/// Count metadata unreachable from retained cache roots and delete it unless `dry_run`.
+/// The caller must hold the cache writer lock and exclude pending downloads.
 fn collect_database(store: &Store, dry_run: bool) -> Result<GcResult> {
     let mut live = std::collections::BTreeSet::new();
     for root in store.retained()? {

@@ -52,9 +52,12 @@ impl Store {
         sync_dir(&s.root)?;
         Ok(s)
     }
+    
+    /// Return whether this store uses the client metadata-cache backend.
     pub fn is_metadata(&self) -> bool {
         self.db.is_some()
     }
+    
     /// Serialize writers and GC. On a store this also brings the derived pack lookup
     /// table up to date, which is only safe while no other writer runs.
     pub fn writer_lock(&self) -> Result<File> {
@@ -66,6 +69,8 @@ impl Store {
         ensure_dir(&self.root)?;
         lock_file(&self.root.join("metadata.lock"))
     }
+    
+    /// Lock the metadata database connection, failing for another backend or a poisoned lock.
     fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.db
             .as_ref()
@@ -73,6 +78,9 @@ impl Store {
             .lock()
             .map_err(|_| invalid("metadata database lock poisoned"))
     }
+    
+    /// Read cached metadata bytes, failing if the object is absent or exceeds `limit`.
+    /// Digest and encoding verification are left to the caller.
     pub(super) fn db_read(&self, id: Id, limit: usize) -> Result<Vec<u8>> {
         let c = self.connection()?;
         let b: Vec<u8> = c
@@ -87,6 +95,8 @@ impl Store {
         }
         Ok(b)
     }
+    /// Validate and cache metadata bytes under `id`.
+    /// Reject an existing object whose bytes differ, regardless of the store verification mode.
     pub(super) fn db_put(&self, id: Id, b: &[u8]) -> Result<()> {
         Object::decode(b, id)?;
         let c = self.connection()?;
@@ -115,6 +125,8 @@ impl Store {
             .map_err(sql)?;
         Ok(())
     }
+    /// Check whether an object is stored, including an unpublished pack batch.
+    /// Cached remote pack locations alone do not count as stored metadata.
     pub fn contains(&self, id: Id) -> Result<bool> {
         if self.packs.is_some() {
             return self.pack_contains(id);
@@ -162,6 +174,7 @@ impl Store {
         .map_err(sql)?;
         tx.commit().map_err(sql)
     }
+    /// Atomically remove a cached remote index and all locations recorded by it.
     pub fn forget_index(&self, name: Id) -> Result<()> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql)?;
@@ -191,6 +204,7 @@ impl Store {
         }
         Ok(())
     }
+    /// Return one cached remote pack location for `id`, or `None` if none is known.
     pub fn pack_location(&self, id: Id) -> Result<Option<Location>> {
         self.connection()?
             .query_row(
@@ -238,6 +252,7 @@ impl Store {
         })
         .collect()
     }
+    /// Add or remove a metadata-cache reference of `kind` without changing other references.
     pub(super) fn db_ref(&self, kind: &str, id: Id, add: bool) -> Result<()> {
         let c = self.connection()?;
         let query = if add {
@@ -254,6 +269,7 @@ impl Store {
             .query_row("SELECT count(*) FROM objects", [], |r| r.get(0))
             .map_err(sql)
     }
+    /// Read an unsigned integer setting from the metadata cache, or `None` if absent.
     pub fn setting(&self, key: &str) -> Result<Option<u64>> {
         self.connection()?
             .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
@@ -262,6 +278,7 @@ impl Store {
             .optional()
             .map_err(sql)
     }
+    /// Insert or replace an unsigned integer setting in the metadata cache.
     pub fn set_setting(&self, key: &str, value: u64) -> Result<()> {
         self.connection()?
             .execute(
@@ -271,6 +288,7 @@ impl Store {
             .map_err(sql)?;
         Ok(())
     }
+    /// Atomically replace every metadata-cache reference of `kind` with `id`.
     pub(super) fn replace_refs(&self, kind: &str, id: Id) -> Result<()> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql)?;
@@ -280,6 +298,7 @@ impl Store {
             .map_err(sql)?;
         tx.commit().map_err(sql)
     }
+    /// List snapshot IDs recorded under the given metadata-cache reference kind.
     pub fn metadata_refs(&self, kind: &str) -> Result<Vec<Id>> {
         let c = self.connection()?;
         let mut stmt = c
@@ -290,6 +309,7 @@ impl Store {
             .map_err(sql)?;
         rows.map(|r| blob_id(r.map_err(sql)?)).collect()
     }
+    /// List cached metadata object IDs and their encoded byte lengths.
     pub fn metadata_objects(&self) -> Result<Vec<(Id, u64)>> {
         let c = self.connection()?;
         let mut stmt = c
@@ -304,6 +324,8 @@ impl Store {
         })
         .collect()
     }
+    /// Delete cached metadata objects outside `live` in one transaction.
+    /// The caller supplies the complete live set; references and pack locations are preserved.
     pub fn prune_metadata(&self, live: &BTreeSet<Id>) -> Result<()> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql)?;
@@ -329,6 +351,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Build a minimal snapshot object for metadata-cache tests.
     fn snapshot() -> Object {
         Object::Snapshot {
             root: Id([1; 32]),
@@ -336,6 +359,7 @@ mod tests {
             hardlinks: false,
         }
     }
+    /// Check metadata persistence, root replacement, locking, and rejection of content and corruption.
     #[test]
     fn metadata_is_persistent_verified_and_excludes_content() {
         let t = tempfile::tempdir().unwrap();

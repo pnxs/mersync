@@ -2,10 +2,13 @@ use mersync_core::{Entry, Id, Kind, MAX_DEPTH, Metadata, Object, Params, Result,
 use mersync_transport::Source;
 use std::collections::VecDeque;
 
+/// Read a snapshot and return its root directory ID and chunking parameters.
+/// Fail if `id` names another object kind.
 pub fn snapshot(source: &mut dyn Source, id: Id) -> Result<(Id, Params)> {
     let (root, params, _) = snapshot_details(source, id)?;
     Ok((root, params))
 }
+/// Read a snapshot's directory root, chunking parameters, and hardlink capability flag.
 fn snapshot_details(source: &mut dyn Source, id: Id) -> Result<(Id, Params, bool)> {
     match source.object(id)? {
         Object::Snapshot {
@@ -37,6 +40,7 @@ pub struct Directory {
     pub metadata: Metadata,
 }
 impl Directory {
+    /// Open a paged directory with child metadata prefetching enabled.
     pub fn new(source: &mut dyn Source, id: Id) -> Result<Self> {
         Self::open(source, id, true)
     }
@@ -104,6 +108,8 @@ impl Directory {
             other.skip_page();
         }
     }
+    /// Return the next directory entry, loading pages as needed, or `None` at the end.
+    /// Reject duplicate or out-of-order names, page cycles, excessive depth, and page metadata.
     pub fn next(&mut self, source: &mut dyn Source) -> Result<Option<Entry>> {
         loop {
             let Some(frame) = self.frames.last_mut() else {
@@ -165,6 +171,7 @@ pub struct Change {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardlink: Option<String>,
 }
+/// Emit a change record, loading the new file object for its size and digest when applicable.
 fn record(
     source: &mut dyn Source,
     operation: Operation,
@@ -194,6 +201,8 @@ fn record(
         hardlink,
     })
 }
+/// Emit additions or deletions for an entire subtree, visiting each parent before its children.
+/// Reject traversal beyond the tree depth limit.
 fn subtree(
     source: &mut dyn Source,
     e: &Entry,
@@ -234,6 +243,8 @@ fn subtree(
     }
     Ok(())
 }
+/// Compare directories recursively and emit metadata, content, and hardlink changes.
+/// Skip identical subtrees and shared pages; report kind changes as deletion then addition.
 fn compare(
     source: &mut dyn Source,
     old: Id,
@@ -314,6 +325,7 @@ fn compare(
     }
     Ok(())
 }
+/// Join a tree-relative prefix and entry name with a slash, allowing an empty prefix.
 fn join(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
         name.into()
@@ -321,6 +333,8 @@ fn join(prefix: &str, name: &str) -> String {
         format!("{prefix}/{name}")
     }
 }
+/// Emit changes between two snapshots without fetching file contents.
+/// Skip equal subtrees and pages, and propagate source or callback errors.
 pub fn diff(
     source: &mut dyn Source,
     old: Id,
@@ -341,6 +355,9 @@ pub fn diff(
 /// anchor; absence means the file is independent.
 pub const REPORT_VERSION: u64 = 1;
 
+/// Validate groups in a snapshot that advertises hardlinks.
+/// Require a shared file ID, at least two members, and the smallest path as each anchor.
+/// Return immediately when the snapshot does not advertise hardlinks.
 pub fn validate_hardlink_groups(source: &mut dyn Source, target: Id) -> Result<()> {
     use std::collections::BTreeMap;
     let Object::Snapshot {
@@ -353,6 +370,8 @@ pub fn validate_hardlink_groups(source: &mut dyn Source, target: Id) -> Result<(
         return Ok(());
     }
     type Groups = BTreeMap<String, (Id, String, usize)>;
+    /// Gather hardlink group IDs, smallest member paths, and counts while walking directories.
+    /// Reject inconsistent file IDs and excessive tree depth.
     fn walk(
         source: &mut dyn Source,
         id: Id,
@@ -394,11 +413,15 @@ pub fn validate_hardlink_groups(source: &mut dyn Source, target: Id) -> Result<(
     Ok(())
 }
 
+/// Visit chunk references in file order, returning total bytes and chunk count.
+/// Validate branch totals, depth, cycles, and arithmetic overflow; the callback reads content.
 pub fn chunks(
     source: &mut dyn Source,
     id: Id,
     mut emit: impl FnMut(&mut dyn Source, Id, u64) -> Result<()>,
 ) -> Result<(u64, u64)> {
+    /// Walk a chunk subtree in order, checking ancestry and advertised child totals.
+    /// Return its byte and chunk totals, propagating callback failures.
     fn visit(
         source: &mut dyn Source,
         id: Id,

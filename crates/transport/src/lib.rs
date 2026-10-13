@@ -32,6 +32,7 @@ pub trait Source {
     }
     fn reused_data(&mut self) {}
 }
+
 impl Source for Store {
     fn pending(&mut self, id: Id) -> Result<()> {
         Store::pending(self, id)
@@ -52,6 +53,7 @@ impl Source for Store {
         Store::latest(self)
     }
 }
+
 #[derive(Default, Clone, Debug, serde::Serialize)]
 pub struct Metrics {
     pub requests: u64,
@@ -61,6 +63,7 @@ pub struct Metrics {
     pub prefetch_bytes: u64,
     pub objects_reused: u64,
 }
+
 impl Metrics {
     fn add(&mut self, bytes: usize, class: Class) {
         *match class {
@@ -70,6 +73,7 @@ impl Metrics {
         } += bytes as u64;
     }
 }
+
 /// What a response is counted as.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
@@ -77,6 +81,7 @@ enum Class {
     Chunk,
     Prefetch,
 }
+
 impl std::fmt::Display for Class {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -86,6 +91,7 @@ impl std::fmt::Display for Class {
         })
     }
 }
+
 /// `bytes=a-b` for a range, `whole file` otherwise (for traces).
 fn describe_range(range: Option<(u64, u64)>) -> String {
     match range {
@@ -93,6 +99,7 @@ fn describe_range(range: Option<(u64, u64)>) -> String {
         None => "whole file".into(),
     }
 }
+
 enum Backend {
     Http {
         base: reqwest::Url,
@@ -102,6 +109,7 @@ enum Backend {
         root: std::path::PathBuf,
     },
 }
+
 impl Backend {
     fn open(url: &str, allow_http: bool) -> Result<Self> {
         let mut base = reqwest::Url::parse(url).or_invalid()?;
@@ -151,10 +159,12 @@ impl Backend {
         Ok(Self::Http { base, client })
     }
 }
+
 /// Check that `url` is an acceptable source URL without contacting it.
 pub fn check_url(url: &str, allow_http: bool) -> Result<()> {
     Backend::open(url, allow_http).map(drop)
 }
+
 /// Chunks this close together in one pack are fetched with a single range request.
 const RANGE_GAP: u64 = 16 * 1024;
 /// Upper bound on the bytes of one coalesced range request.
@@ -163,6 +173,7 @@ const MAX_RANGE: u64 = 16 * 1024 * 1024;
 const MAX_REFRESHES: u32 = 3;
 /// Bytes of not-yet-verified objects kept from coalesced range responses.
 const STASH_BYTES: usize = 64 * 1024 * 1024;
+
 /// Objects that arrived inside a range response but were not requested yet. They are
 /// verified like any download when they are used; the oldest are dropped first.
 #[derive(Default)]
@@ -171,6 +182,7 @@ struct Stash {
     order: VecDeque<Id>,
     bytes: usize,
 }
+
 impl Stash {
     fn insert(&mut self, id: Id, b: Vec<u8>) {
         if self.objects.contains_key(&id) || b.len() > STASH_BYTES {
@@ -186,12 +198,14 @@ impl Stash {
             }
         }
     }
+
     fn take(&mut self, id: Id) -> Option<Vec<u8>> {
         let b = self.objects.remove(&id)?;
         self.bytes -= b.len();
         Some(b)
     }
 }
+
 /// One coalesced range request: pack, byte range, and the located objects inside.
 type Run = (Id, u64, u64, Vec<(Location, usize)>);
 pub struct UrlSource {
@@ -201,6 +215,7 @@ pub struct UrlSource {
     pub cache: Store,
     pub metrics: Metrics,
 }
+
 impl UrlSource {
     pub fn new(url: &str, cache: Store, allow_http: bool) -> Result<Self> {
         Ok(Self {
@@ -211,10 +226,12 @@ impl UrlSource {
             metrics: Metrics::default(),
         })
     }
+
     fn get(&mut self, path: &str, limit: usize, class: Class) -> Result<Vec<u8>> {
         self.fetch(path, limit, None, class)?
             .ok_or_else(|| invalid(format!("unavailable ref/object: {path} (404)")))
     }
+
     /// GET a whole file, or exactly `range = (offset, length)` of it. `None` means 404.
     fn fetch(
         &mut self,
@@ -341,6 +358,7 @@ impl UrlSource {
         }
         Err(invalid(format!("HTTP retrieval failed: {path}: {last}")))
     }
+
     /// Cache newly listed indexes and forget removed ones. Returns false if a listed
     /// index disappeared meanwhile (the publisher merged it), so the list is stale.
     fn load_indexes(&mut self, list: &[u8]) -> Result<bool> {
@@ -376,6 +394,7 @@ impl UrlSource {
         }
         Ok(true)
     }
+
     fn refresh(&mut self) -> Result<bool> {
         while self.refreshes < MAX_REFRESHES {
             let list = self.get(INDEX_LIST, MAX_INDEX_LIST_BYTES, Class::Metadata)?;
@@ -385,6 +404,7 @@ impl UrlSource {
         }
         Ok(false)
     }
+
     fn locate(&mut self, id: Id) -> Result<Location> {
         loop {
             if let Some(loc) = self.cache.pack_location(id)? {
@@ -404,6 +424,7 @@ impl UrlSource {
             }
         }
     }
+
     /// Fetch `[start, end)` of `pack`; a prefetch stashes every indexed object inside.
     /// `None` if the pack has been removed.
     fn pack_range(
@@ -429,6 +450,7 @@ impl UrlSource {
         }
         Ok(Some(bytes))
     }
+
     /// A pack removed by server GC invalidates cached locations: reload and relocate.
     fn pack_object(&mut self, id: Id, limit: usize, class: Class) -> Result<Vec<u8>> {
         loop {
@@ -446,6 +468,7 @@ impl UrlSource {
             }
         }
     }
+
     /// Group located objects into range requests: same pack, gaps of at most
     /// `RANGE_GAP`, at most `MAX_RANGE` bytes. Yields `(pack, start, end, members)`.
     fn runs(mut located: Vec<(Location, usize)>) -> Vec<Run> {
@@ -467,6 +490,7 @@ impl UrlSource {
         }
         runs
     }
+
     fn pack_data_many(&mut self, wanted: &[(Id, u64)]) -> Result<Vec<Vec<u8>>> {
         let mut out = vec![Vec::new(); wanted.len()];
         let mut located = Vec::with_capacity(wanted.len());
@@ -513,6 +537,7 @@ impl UrlSource {
         }
         Ok(out)
     }
+
     /// Fetch uncached objects with known locations in coalesced ranges, stashing them.
     fn pack_prefetch(&mut self, ids: &[Id]) -> Result<()> {
         let mut located = vec![];
@@ -554,19 +579,24 @@ impl UrlSource {
         Ok(())
     }
 }
+
 impl Source for UrlSource {
     fn pending(&mut self, id: Id) -> Result<()> {
         self.cache.pending(id)
     }
+
     fn clear_pending(&mut self, id: Id) -> Result<()> {
         self.cache.clear_pending(id)
     }
+
     fn keep_root(&mut self, root: Root, id: Id) -> Result<()> {
         self.cache.set_root(root, id)
     }
+
     fn reused_data(&mut self) {
         self.metrics.objects_reused += 1;
     }
+
     fn object(&mut self, id: Id) -> Result<Object> {
         if self.cache.contains(id)? {
             match self.cache.object(id) {
@@ -589,6 +619,7 @@ impl Source for UrlSource {
         let b = self.pack_object(id, MAX_METADATA, Class::Metadata)?;
         self.cache.import_object(id, &b)
     }
+
     fn data(&mut self, id: Id, length: u64) -> Result<Vec<u8>> {
         if length > MAX_CHUNK as u64 {
             return Err(invalid("chunk length limit"));
@@ -602,15 +633,18 @@ impl Source for UrlSource {
         }
         Ok(b)
     }
+
     fn data_many(&mut self, wanted: &[(Id, u64)]) -> Result<Vec<Vec<u8>>> {
         self.pack_data_many(wanted)
     }
+
     fn prefetch(&mut self, ids: &[Id]) {
         if let Err(e) = self.pack_prefetch(ids) {
             // Best effort: the objects are fetched individually when requested.
             tracing::debug!(%e, "prefetch failed");
         }
     }
+    
     fn latest(&mut self) -> Result<Id> {
         parse_ref(&self.get("v2/refs/latest", 65, Class::Metadata)?)
     }

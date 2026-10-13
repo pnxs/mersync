@@ -12,6 +12,8 @@ mersync-publisher.workspace = true
 mersync-transport.workspace = true
 mersync-sync.workspace = true
 clap.workspace = true
+bytesize.workspace = true
+humantime.workspace = true
 serde_json.workspace = true
 tracing-subscriber.workspace = true
 

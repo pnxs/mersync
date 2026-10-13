@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Create a temporary source tree and empty store for workflow tests.
 fn setup() -> (tempfile::TempDir, PathBuf, Store) {
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("source");
@@ -24,9 +25,11 @@ fn setup() -> (tempfile::TempDir, PathBuf, Store) {
     let store = Store::new(t.path().join("repo")).unwrap();
     (t, src, store)
 }
+/// Publish the test source using default chunking parameters and return its snapshot ID.
 fn publish_root(src: &Path, s: &Store) -> Id {
     publish(src, s, Params::default(), false).unwrap()
 }
+/// Collect all change records between two test snapshots.
 fn changes(s: &mut Store, from: Id, to: Id) -> Vec<tree::Change> {
     let mut out = vec![];
     tree::diff(s, from, to, |c| {
@@ -36,6 +39,7 @@ fn changes(s: &mut Store, from: Id, to: Id) -> Vec<tree::Change> {
     .unwrap();
     out
 }
+/// Find a named entry in a snapshot's root directory, panicking if absent.
 fn child(s: &mut Store, root: Id, name: &str) -> Id {
     let (root, _) = tree::snapshot(s, root).unwrap();
     let mut d = Directory::new(s, root).unwrap();
@@ -47,6 +51,7 @@ fn child(s: &mut Store, root: Id, name: &str) -> Id {
     panic!("missing child")
 }
 
+/// Check direct updates between snapshots, rollback, and verification of installed content.
 #[test]
 fn a_b_c_direct_sync_rollback_and_verify() {
     let (t, src, mut s) = setup();
@@ -78,6 +83,7 @@ fn a_b_c_direct_sync_rollback_and_verify() {
     assert!(verify_tree(&mut s, a, &output.canonicalize().unwrap()).is_err());
 }
 
+/// Check preservation and evolution of hardlink groups through updates and rollback.
 #[test]
 fn preserves_source_hardlinks_and_handles_split_join_removal_and_rollback() {
     use std::os::unix::fs::MetadataExt;
@@ -173,6 +179,7 @@ fn preserves_source_hardlinks_and_handles_split_join_removal_and_rollback() {
     assert!(verify_tree(&mut store, a, &output).is_err());
 }
 
+/// Check that packages report hardlink-only changes and share payload inodes within groups.
 #[test]
 fn incremental_packages_record_topology_only_changes_and_link_payloads() {
     use std::os::unix::fs::MetadataExt;
@@ -226,6 +233,7 @@ fn incremental_packages_record_topology_only_changes_and_link_payloads() {
     assert_eq!(json["changes"][0]["hardlink"], "a");
 }
 
+/// Check hardlink reconstruction across directory pages when an alias is visited before its anchor.
 #[test]
 fn hardlinks_cross_directory_pages_and_need_not_visit_the_anchor_first() {
     use std::os::unix::fs::MetadataExt;
@@ -257,6 +265,7 @@ fn hardlinks_cross_directory_pages_and_need_not_visit_the_anchor_first() {
     );
     verify_tree(&mut store, root, &output).unwrap();
 }
+/// Check package payloads and reports for changed files, deletions, empty directories, and kind changes.
 #[test]
 fn incremental_files_deletions_empty_dirs_and_kind_changes() {
     let (t, src, mut s) = setup();
@@ -309,10 +318,12 @@ struct Counting {
     fail_data: bool,
 }
 impl Source for Counting {
+    /// Record requested metadata IDs and delegate to the test store.
     fn object(&mut self, id: Id) -> Result<Object> {
         self.objects.push(id);
         self.store.object(id)
     }
+    /// Count content requests and optionally inject a transfer failure before reading the store.
     fn data(&mut self, id: Id, n: u64) -> Result<Vec<u8>> {
         self.data_calls += 1;
         if self.fail_data {
@@ -320,10 +331,12 @@ impl Source for Counting {
         }
         self.store.data(id, n)
     }
+    /// Return the test store's latest snapshot ID.
     fn latest(&mut self) -> Result<Id> {
         self.store.latest()
     }
 }
+/// Check that diff skips unchanged subtrees and makes no content requests.
 #[test]
 fn diff_skips_equal_subtrees_and_never_reads_content() {
     let (_t, src, mut store) = setup();
@@ -351,6 +364,7 @@ fn diff_skips_equal_subtrees_and_never_reads_content() {
     tree::diff(&mut source, a, a, |_| panic!("no changes")).unwrap();
     assert_eq!(source.objects.len(), 2);
 }
+/// Check that failed staging preserves the active snapshot and a retry recovers through the journal.
 #[test]
 fn failed_materialization_and_journal_recovery_keep_active_tree() {
     let (t, src, store) = setup();
@@ -387,6 +401,7 @@ fn failed_materialization_and_journal_recovery_keep_active_tree() {
     );
     assert!(!state.join("journal.json").exists());
 }
+/// Check that corrupt chunks and inconsistent chunk-tree totals prevent activation.
 #[test]
 fn corrupted_chunks_and_invalid_branch_totals_fail_before_activation() {
     let (t, src, mut s) = setup();
@@ -405,6 +420,7 @@ fn corrupted_chunks_and_invalid_branch_totals_fail_before_activation() {
     assert!(sync_snapshot(&mut s, a, &t.path().join("state"), &t.path().join("output")).is_err());
     assert_eq!(active_root(&t.path().join("output")).unwrap(), None);
 }
+/// Check recorded timestamps, executable permissions, and updates that change only metadata.
 #[test]
 fn timestamps_permissions_and_metadata_only_change() {
     use std::os::unix::fs::PermissionsExt;
@@ -426,6 +442,7 @@ fn timestamps_permissions_and_metadata_only_change() {
         0o111
     );
 }
+/// Check store reachability collection and removal of unneeded metadata and cached chunk lists.
 #[test]
 fn gc_keeps_retained_roots_and_prunes_cached_metadata() {
     let (t, src, s) = setup();
@@ -439,6 +456,7 @@ fn gc_keeps_retained_roots_and_prunes_cached_metadata() {
     assert!(s.object(root).is_ok());
     // A client cache keeps only metadata reachable from its retained roots.
     let mut cache = Store::metadata(t.path().join("cache")).unwrap();
+    /// Recursively copy a test object and its metadata descendants into the client cache.
     fn copy(s: &Store, m: &Store, id: Id) {
         let obj = s.object(id).unwrap();
         m.put_object(&obj).unwrap();
@@ -476,6 +494,7 @@ fn gc_keeps_retained_roots_and_prunes_cached_metadata() {
     tree::diff(&mut cache, root, root, |_| panic!()).unwrap();
 }
 
+/// Check rejection of malformed chunk totals, symlinks, and conflicting existing packages.
 #[test]
 fn malformed_totals_symlinks_and_package_conflicts_are_rejected() {
     let (t, src, mut store) = setup();
@@ -527,6 +546,7 @@ fn malformed_totals_symlinks_and_package_conflicts_are_rejected() {
     assert!(export_incremental(&mut store, next, original, &state, &delta, &report).is_err());
 }
 
+/// Run the crash-injection subprocess when its temporary root is supplied through the environment.
 #[test]
 #[ignore = "helper subprocess used by process_crash_recovery"]
 fn crash_worker() {
@@ -538,12 +558,15 @@ fn crash_worker() {
     let target = store.latest().unwrap();
     struct Crash(Store);
     impl Source for Crash {
+        /// Delegate metadata reads to the subprocess test store.
         fn object(&mut self, id: Id) -> Result<Object> {
             self.0.object(id)
         }
+        /// Exit the subprocess on its first content request to simulate an interrupted sync.
         fn data(&mut self, _: Id, _: u64) -> Result<Vec<u8>> {
             std::process::exit(77)
         }
+        /// Return the subprocess test store's latest snapshot ID.
         fn latest(&mut self) -> Result<Id> {
             self.0.latest()
         }
@@ -557,6 +580,7 @@ fn crash_worker() {
     .unwrap();
 }
 
+/// Check that sync recovers after a subprocess exits abruptly while fetching content.
 #[test]
 fn process_crash_recovery() {
     let (t, src, mut store) = setup();
@@ -579,6 +603,7 @@ fn process_crash_recovery() {
     verify_tree(&mut store, b, &output.canonicalize().unwrap()).unwrap();
 }
 
+/// Check ordered chunk traversal, aggregate totals, and reconstruction through a multilevel tree.
 #[test]
 fn multilevel_chunk_tree_roundtrip_and_offsets() {
     let (t, src, mut store) = setup();
@@ -619,6 +644,7 @@ fn multilevel_chunk_tree_roundtrip_and_offsets() {
     assert_eq!(fs::read(output.join("many-chunks")).unwrap(), bytes);
 }
 
+/// Check that pending downloads block GC until their markers are cleared.
 #[test]
 fn gc_refuses_to_run_during_pending_downloads() {
     let (_t, src, s) = setup();
@@ -634,6 +660,7 @@ fn gc_refuses_to_run_during_pending_downloads() {
     mersync_sync::gc::collect(&s, true).unwrap();
 }
 
+/// Check rebuilding of damaged installed files and recovery after interrupted installation.
 #[test]
 fn damaged_or_interrupted_installs_heal_on_next_sync() {
     let t = tempfile::tempdir().unwrap();
@@ -686,6 +713,7 @@ fn damaged_or_interrupted_installs_heal_on_next_sync() {
     verify_tree(&mut store, b, &output).unwrap();
 }
 
+/// Check traversal and synchronization of snapshots with flattened depth-limited directory listings.
 #[test]
 fn depth_limited_snapshots_list_subtrees_and_sync_like_ordinary_ones() {
     use mersync_publisher::{Options, publish_with};

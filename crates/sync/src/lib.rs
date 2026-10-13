@@ -22,6 +22,8 @@ use tree::{Change, Directory, Operation};
 /// Reserved directory for client configuration, metadata and recovery state.
 pub const STATE_DIR: &str = ".mersync";
 
+/// Set standard directory permissions or file permissions with the recorded executable bits.
+/// Apply the recorded modification time when one is present.
 fn apply_metadata(path: &Path, metadata: &Metadata, file: bool) -> Result<()> {
     fs::set_permissions(
         path,
@@ -36,6 +38,7 @@ fn apply_metadata(path: &Path, metadata: &Metadata, file: bool) -> Result<()> {
     }
     Ok(())
 }
+/// Read a file object and return its length, content digest, chunk-tree root, and metadata.
 fn file_object(source: &mut dyn Source, id: Id) -> Result<(u64, Id, Option<Id>, Metadata)> {
     match source.object(id)? {
         Object::File {
@@ -51,6 +54,12 @@ fn file_object(source: &mut dyn Source, id: Id) -> Result<(u64, Id, Option<Id>, 
 /// Chunk bytes requested together while reconstructing a file; bounds client RAM.
 const FETCH_WINDOW: u64 = 8 * 1024 * 1024;
 const FETCH_CHUNKS: usize = 1024;
+/// Create a new file from bounded batches of source chunks and apply its metadata.
+/// Verify the reconstructed length and digest, returning the number of bytes written.
+/// Fail if the destination exists; an error may leave a partial file for the caller to clean up.
+///
+/// # Panics
+/// Panics if `path` has no parent component.
 pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<u64> {
     let (size, digest, root, metadata) = file_object(source, id)?;
     ensure_dir(path.parent().unwrap())?;
@@ -95,7 +104,7 @@ pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<
     apply_metadata(path, &metadata, true)?;
     Ok(written)
 }
-/// Check type, length and selected metadata; with `content`, also the digest and manifest.
+/// Check type, length and selected metadata; with `content`, also verify the file digest.
 fn check_file(source: &mut dyn Source, id: Id, path: &Path, content: bool) -> Result<()> {
     let (size, digest, _, metadata) = file_object(source, id)?;
     let m = fs::symlink_metadata(path)?;
@@ -137,6 +146,8 @@ struct HardlinkCheck {
     inodes: BTreeMap<(u64, u64), String>,
 }
 impl HardlinkCheck {
+    /// Check a file's inode against its declared hardlink group and record its membership.
+    /// Reject links between independent files; return whether this file needs its own content check.
     fn observe(
         &mut self,
         anchor: Option<&str>,
@@ -178,6 +189,8 @@ impl HardlinkCheck {
         }
         Ok(true)
     }
+    /// Check that observed groups match the snapshot's hardlink capability.
+    /// Require at least two members per group and its smallest path as the anchor.
     fn finish(&self, advertised: bool) -> Result<()> {
         if advertised == self.groups.is_empty() {
             return Err(invalid(
@@ -216,6 +229,7 @@ impl Listing {
         }
         Ok(())
     }
+    /// Register an inline directory with no children counted yet.
     pub(crate) fn add_dir(&mut self, name: &str) {
         self.dirs.insert(name.to_owned(), 0);
     }
@@ -232,12 +246,15 @@ pub(crate) fn empty_dir(source: &mut dyn Source, id: Id) -> Result<Option<Metada
         _ => Err(invalid("expected Directory")),
     }
 }
+/// Count immediate directory entries, optionally excluding the reserved state directory.
 fn entry_count(path: &Path, skip_state: bool) -> Result<usize> {
     Ok(fs::read_dir(path)?.try_fold(0, |n, e| {
         let e = e?;
         Ok::<_, std::io::Error>(n + usize::from(!(skip_state && e.file_name() == STATE_DIR)))
     })?)
 }
+/// Verify a directory's layout, selected metadata, and hardlink relationships recursively.
+/// Optionally verify file contents, and reject unexpected entries or excessive depth.
 fn check_dir(
     source: &mut dyn Source,
     id: Id,
@@ -321,6 +338,7 @@ pub fn verify_tree(source: &mut dyn Source, target: Id, path: &Path) -> Result<(
 pub fn verify_tree_shallow(source: &mut dyn Source, target: Id, path: &Path) -> Result<()> {
     check_tree(source, target, path, false)
 }
+/// Verify a snapshot's installed tree and hardlink capability, optionally checking file digests.
 fn check_tree(source: &mut dyn Source, target: Id, path: &Path, content: bool) -> Result<()> {
     let Object::Snapshot {
         root, hardlinks, ..
@@ -333,6 +351,8 @@ fn check_tree(source: &mut dyn Source, target: Id, path: &Path, content: bool) -
     links.finish(hardlinks)
 }
 
+/// Resolve a path against the current directory and normalize dot components lexically.
+/// This does not access the target or resolve symlinks.
 fn absolute(path: &Path) -> Result<PathBuf> {
     let p = if path.is_absolute() {
         path.to_path_buf()
@@ -358,6 +378,10 @@ pub struct ExportResult {
     pub changes: u64,
     pub bytes_written: u64,
 }
+/// Publish an incremental package with changed payloads under `files/` and a JSON report.
+/// Lock the state and package destination, reuse verified installed chunks where possible,
+/// and retain the target as the export baseline. Verify an existing package instead of replacing it.
+/// The report must be inside the package but outside `files/`; state and package must not overlap.
 pub fn export_incremental(
     source: &mut dyn Source,
     from: Id,
@@ -496,6 +520,8 @@ pub fn export_incremental(
     }
     result
 }
+/// Validate an existing package's report, payload layout, file contents, and hardlink relationships.
+/// Return its change count with zero bytes written, or fail if it conflicts with the requested diff.
 fn verify_package(
     source: &mut dyn Source,
     from: Id,
@@ -597,6 +623,8 @@ fn verify_package(
     result
 }
 
+/// Compare directory and file types against an expected payload layout.
+/// Reject missing or extra entries, symlinks, and excessive recursion depth.
 fn check_layout(expected: &Path, actual: &Path, depth: usize) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(invalid("package depth limit"));
@@ -623,6 +651,8 @@ fn check_layout(expected: &Path, actual: &Path, depth: usize) -> Result<()> {
     Ok(())
 }
 
+/// Count files recursively through directory pages without prefetching their objects.
+/// Reject excessive depth and count overflow.
 fn count_files(source: &mut dyn Source, id: Id, depth: usize) -> Result<u64> {
     if depth > MAX_DEPTH {
         return Err(invalid("tree depth limit"));

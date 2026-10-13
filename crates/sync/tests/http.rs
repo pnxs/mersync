@@ -23,6 +23,8 @@ struct Server {
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Server {
+    /// Start a local range-capable HTTP server and record requested paths.
+    /// Optionally advance the latest ref after reading it or truncate one matching response.
     fn new(root: PathBuf, advance: Option<Id>, truncate_once: Option<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -113,11 +115,13 @@ impl Server {
     }
 }
 impl Drop for Server {
+    /// Signal the test HTTP server to stop and join its worker thread.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.worker.take().unwrap().join().unwrap();
     }
 }
+/// Generate deterministic pseudorandom bytes for HTTP transfer tests.
 fn data(n: usize) -> Vec<u8> {
     mersync_testkit::pseudo_random(81, n)
 }
@@ -127,6 +131,7 @@ fn pack_request(repo: &Store, id: Id) -> String {
     format!("/feed/{}", mersync_store::pack_url(loc.pack, "pack"))
 }
 
+/// Check HTTP sync, local chunk reuse, pinned snapshot refs, and retry after a truncated response.
 #[test]
 fn static_http_sync_incremental_reuse_ref_pinning_and_retry() {
     let t = tempfile::tempdir().unwrap();
@@ -201,6 +206,7 @@ fn static_http_sync_incremental_reuse_ref_pinning_and_retry() {
         "truncated response retried"
     );
 }
+/// Check that missing or corrupt remote objects prevent activation and allow a later successful retry.
 #[test]
 fn missing_and_corrupt_objects_fail_without_activation() {
     let t = tempfile::tempdir().unwrap();
@@ -247,6 +253,7 @@ fn missing_and_corrupt_objects_fail_without_activation() {
     assert_eq!(fs::read(out.join("file")).unwrap(), b"original");
 }
 
+/// Collect a test file's chunk references in file order across its chunk tree.
 fn chunk_leaves(repo: &Store, file: Id) -> Vec<mersync_core::Chunk> {
     let Object::File {
         tree: Some(chunks), ..
@@ -262,6 +269,7 @@ fn chunk_leaves(repo: &Store, file: Id) -> Vec<mersync_core::Chunk> {
     .unwrap();
     leaves
 }
+/// Check batched HTTP ranges, metadata prefetching, and refreshed locations after server GC.
 #[test]
 fn coalesced_ranges_prefetch_and_relocation_after_server_gc() {
     let t = tempfile::tempdir().unwrap();

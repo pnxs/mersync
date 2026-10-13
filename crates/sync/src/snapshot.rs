@@ -15,12 +15,15 @@ pub(super) struct MaterializedLinks {
     root: PathBuf,
 }
 impl MaterializedLinks {
+    /// Format a path relative to the staging root for diagnostics, falling back to the full path.
     fn show(&self, path: &Path) -> String {
         path.strip_prefix(&self.root)
             .unwrap_or(path)
             .display()
             .to_string()
     }
+    /// Link to an already materialized member of `anchor`, returning whether a link was created.
+    /// Reject a member whose file ID differs from the group's recorded ID.
     pub(super) fn link(&self, anchor: Option<&str>, id: Id, path: &Path) -> Result<bool> {
         if let Some((expected, first)) = anchor.and_then(|a| self.groups.get(a)) {
             if *expected != id {
@@ -32,6 +35,7 @@ impl MaterializedLinks {
         }
         Ok(false)
     }
+    /// Record the first materialized member of a hardlink group; ignore independent files.
     pub(super) fn remember(&mut self, anchor: Option<&str>, id: Id, path: &Path) {
         if let Some(anchor) = anchor {
             self.groups
@@ -76,6 +80,7 @@ pub struct SyncResult {
     pub unchanged: bool,
 }
 
+/// Reject root entries using the reserved state name or containing nested relative paths.
 fn validate_root(source: &mut dyn Source, root: Id) -> Result<()> {
     let mut d = Directory::new(source, root)?;
     while let Some(e) = d.next(source)? {
@@ -97,18 +102,22 @@ struct ReuseSource<'a> {
     reused: u64,
 }
 impl Source for ReuseSource<'_> {
+    /// Delegate metadata reads to the underlying source.
     fn object(&mut self, id: Id) -> Result<Object> {
         self.source.object(id)
     }
+    /// Delegate latest-snapshot lookup to the underlying source.
     fn latest(&mut self) -> Result<Id> {
         self.source.latest()
     }
+    /// Reuse a verified local chunk when available, otherwise fetch it from the source.
     fn data(&mut self, id: Id, length: u64) -> Result<Vec<u8>> {
         if let Some(b) = self.local(id, length)? {
             return Ok(b);
         }
         self.source.data(id, length)
     }
+    /// Reuse verified local chunks and batch-fetch the missing ones, preserving request order.
     fn data_many(&mut self, wanted: &[(Id, u64)]) -> Result<Vec<Vec<u8>>> {
         let mut out = vec![Vec::new(); wanted.len()];
         let mut missing = vec![];
@@ -146,6 +155,9 @@ impl ReuseSource<'_> {
     }
 }
 
+/// Reconstruct a file using verified chunks from its installed predecessor where possible.
+/// Re-chunk the predecessor with its original parameters and fetch missing chunks from the source.
+/// Return bytes written and the number of locally reused chunks.
 pub(super) fn materialize_reusing_file(
     source: &mut dyn Source,
     id: Id,
@@ -186,6 +198,9 @@ pub(super) fn materialize_reusing_file(
     Ok((written, reuse.reused))
 }
 
+/// Stage a directory tree, preserving hardlink groups and reusing eligible installed files.
+/// Reconstruct changed or untrusted files, apply directory metadata after their children,
+/// and return the number of file bytes written.
 fn stage_dir(
     source: &mut dyn Source,
     id: Id,
@@ -303,6 +318,7 @@ fn kept_file_matches(
     }
     Ok(matches)
 }
+/// Validate the journal's staging name and derive its staging and backup paths under `meta`.
 fn transaction_paths(meta: &Path, journal: &Journal) -> Result<(PathBuf, PathBuf)> {
     if !journal.staging.starts_with(".staging-")
         || journal.staging.contains('/')
@@ -316,6 +332,7 @@ fn transaction_paths(meta: &Path, journal: &Journal) -> Result<(PathBuf, PathBuf
     ))
 }
 
+/// Move an installed entry into the backup unless it is already backed up or absent.
 fn move_old(output: &Path, backup: &Path, name: &str) -> Result<()> {
     let old = output.join(name);
     let saved = backup.join(name);
@@ -328,6 +345,9 @@ fn move_old(output: &Path, backup: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Resume journaled entry moves, flush the installed tree, and commit its root marker.
+/// After commit, remove staging and backup directories and clear the pending-download marker.
+/// Cleanup is repeatable after interruption; the caller holds the state and output locks.
 fn finish_install(
     source: &mut dyn Source,
     journal: &Journal,
@@ -378,6 +398,10 @@ fn finish_install(
     Ok(())
 }
 
+/// Install a snapshot through staged files and a recoverable activation journal.
+/// Lock and bind the state and output, resume interrupted work, and reuse installed data.
+/// Reject unmanaged output entries on first installation and overlapping state/output paths
+/// except for the output's reserved state directory. Return installation and byte counts.
 pub fn sync_snapshot(
     source: &mut dyn Source,
     target: Id,
@@ -388,24 +412,29 @@ pub fn sync_snapshot(
     ensure_dir(output)?;
     let state = state.canonicalize()?;
     let output = output.canonicalize()?;
+    
     if (state.starts_with(&output) && state != output.join(STATE_DIR)) || output.starts_with(&state)
     {
         return Err(invalid(
             "state/output must not overlap except for output/.mersync",
         ));
     }
+    
     let meta = output.join(STATE_DIR);
     ensure_dir(&meta)?;
+    
     let _state_lock = lock(&state)?;
     let _output_lock = if state != meta {
         Some(lock(&meta)?)
     } else {
         None
     };
+    
     let (root, _) = tree::snapshot(source, target)?;
     validate_root(source, root)?;
     Config::bind(&state, &output)?;
     let journal_path = state.join("journal.json");
+    
     // After an interrupted sync the installed files are checked by content.
     let recovered = journal_path.exists();
     if recovered {
@@ -427,6 +456,7 @@ pub fn sync_snapshot(
         fs::remove_file(&journal_path)?;
         sync_dir(&state)?;
     }
+    
     let previous = active_root(&output)?;
     // A completed previous sync is trusted without walking the tree; kept files in
     // changed directories are checked while staging. After an interrupted sync the
@@ -446,6 +476,7 @@ pub fn sync_snapshot(
             true
         }
     };
+    
     tracing::debug!(
         "target {target}, installed {}, installed tree {}",
         previous.map_or("nothing".into(), |p| p.to_string()),
@@ -455,6 +486,7 @@ pub fn sync_snapshot(
             "untrusted, healing"
         }
     );
+    
     if previous == Some(target) && trusted {
         source.keep_root(Root::Installed, target)?;
         source.clear_pending(target)?;
@@ -466,10 +498,12 @@ pub fn sync_snapshot(
             unchanged: true,
         });
     }
+    
     let old_root = previous
         .map(|id| tree::snapshot(source, id).map(|s| s.0))
         .transpose()?;
     let mut changed_files = 0;
+    
     if let Some(previous) = previous {
         tree::diff(source, previous, target, |c| {
             if c.kind == Kind::File {
@@ -480,6 +514,7 @@ pub fn sync_snapshot(
     } else {
         changed_files = count_files(source, root, 0)?;
     }
+    
     let mut journal = Journal {
         target,
         previous,
@@ -502,6 +537,7 @@ pub fn sync_snapshot(
             ..Default::default()
         },
     )?;
+    
     // Reconstructed files were digest-checked while written and kept files were
     // checked when linked, so the staged tree is not walked again. Staged data must be durable before installation starts moving entries.
     sync_filesystem(&stage)?;
@@ -528,6 +564,7 @@ pub fn sync_snapshot(
 mod tests {
     use super::*;
 
+    /// Check recovery at installation checkpoints and cleanup of journals, pending markers, and staging.
     #[test]
     fn resumes_every_installation_phase_without_retaining_payloads() {
         for checkpoint in 0..7 {
@@ -624,6 +661,7 @@ mod tests {
         }
     }
 
+    /// Check that initial sync preserves unmanaged files and rejects snapshots using the state path.
     #[test]
     fn refuses_unmanaged_files_and_reserved_metadata_paths() {
         let t = tempfile::tempdir().unwrap();

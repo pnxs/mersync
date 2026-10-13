@@ -2,6 +2,7 @@
 use mersync_core::{Entry, Id, Kind, Metadata, Object, Params, Result};
 use mersync_sync::tree;
 use mersync_transport::Source;
+/// Encode an integer as a deterministic synthetic object ID.
 fn id(n: u64) -> Id {
     let mut b = [0; 32];
     b[..8].copy_from_slice(&n.to_be_bytes());
@@ -12,6 +13,7 @@ struct Million {
     bytes: u64,
 }
 impl Source for Million {
+    /// Generate requested hierarchy metadata lazily and count metadata requests and encoded bytes.
     fn object(&mut self, hash: Id) -> Result<Object> {
         self.requests += 1;
         let n = u64::from_be_bytes(hash.0[..8].try_into().unwrap());
@@ -95,13 +97,16 @@ impl Source for Million {
         self.bytes += object.encode()?.len() as u64;
         Ok(object)
     }
+    /// Fail the test if a metadata-only diff requests file contents.
     fn data(&mut self, _: Id, _: u64) -> Result<Vec<u8>> {
         panic!("diff must never download content")
     }
+    /// Return the newer synthetic snapshot ID.
     fn latest(&mut self) -> Result<Id> {
         Ok(id(2))
     }
 }
+/// Check that a million-file diff finds 100 changes within a bounded metadata request budget.
 #[test]
 fn million_files_change_100_skips_900_unchanged_directories() {
     let mut source = Million {
