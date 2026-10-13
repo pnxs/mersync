@@ -1,6 +1,7 @@
 use mersync_core::{Id, Kind, Object, Params, Result, invalid};
 use mersync_publisher::publish;
 use mersync_store::{Store, atomic_write};
+use mersync_sync::STATE_DIR;
 use mersync_sync::{
     active_root, export_incremental, sync_snapshot,
     tree::{self, Directory, Operation},
@@ -57,7 +58,7 @@ fn a_b_c_direct_sync_rollback_and_verify() {
     fs::write(src.join("added"), b"C").unwrap();
     let c = publish_root(&src, &s);
     let output = t.path().join("output");
-    let state = output.join(".mersync");
+    let state = output.join(STATE_DIR);
     sync_snapshot(&mut s, a, &state, &output).unwrap();
     sync_snapshot(&mut s, c, &state, &output).unwrap();
     assert_eq!(active_root(&output).unwrap(), Some(c));
@@ -83,7 +84,7 @@ fn preserves_source_hardlinks_and_handles_split_join_removal_and_rollback() {
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("source");
     let output = t.path().join("output");
-    let state = output.join(".mersync");
+    let state = output.join(STATE_DIR);
     fs::create_dir_all(src.join("dir")).unwrap();
     let bytes = vec![7; 2 * 1024 * 1024];
     fs::write(src.join("a"), &bytes).unwrap();
@@ -240,7 +241,7 @@ fn hardlinks_cross_directory_pages_and_need_not_visit_the_anchor_first() {
     fs::copy(src.join("dir/file"), src.join("independent")).unwrap();
     let mut store = Store::new(t.path().join("repo")).unwrap();
     let root = publish_root(&src, &store);
-    let result = sync_snapshot(&mut store, root, &output.join(".mersync"), &output).unwrap();
+    let result = sync_snapshot(&mut store, root, &output.join(STATE_DIR), &output).unwrap();
     assert_eq!(result.bytes_written, 2048);
     let original = fs::metadata(output.join("dir/file")).unwrap();
     assert_eq!(original.nlink(), 142);
@@ -667,7 +668,7 @@ fn damaged_or_interrupted_installs_heal_on_next_sync() {
         format!(r#"{{"target":"{a}","staging":".staging-interrupted"}}"#).as_bytes(),
     )
     .unwrap();
-    fs::create_dir_all(output.join(".mersync/.staging-interrupted")).unwrap();
+    fs::create_dir_all(output.join(STATE_DIR).join(".staging-interrupted")).unwrap();
     sync_snapshot(&mut store, a, &state, &output).unwrap();
     assert_eq!(fs::read(output.join("dir/big")).unwrap(), big);
     assert!(!state.join("journal.json").exists());
@@ -683,4 +684,113 @@ fn damaged_or_interrupted_installs_heal_on_next_sync() {
     assert_eq!(active_root(&output).unwrap(), Some(b));
     assert_eq!(fs::read(output.join("dir/big")).unwrap(), big);
     verify_tree(&mut store, b, &output).unwrap();
+}
+
+#[test]
+fn depth_limited_snapshots_list_subtrees_and_sync_like_ordinary_ones() {
+    use mersync_publisher::{Options, publish_with};
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("source");
+    fs::create_dir_all(src.join("a/b/c")).unwrap();
+    fs::create_dir_all(src.join("a/b/empty")).unwrap();
+    fs::create_dir_all(src.join("a/b-sibling")).unwrap();
+    fs::write(src.join("a/b/c/deep"), b"deep").unwrap();
+    fs::write(src.join("a/b-sibling/x"), b"x").unwrap();
+    fs::write(src.join("a/top"), b"top").unwrap();
+    fs::write(src.join("root-file"), b"root").unwrap();
+    let opt = Options {
+        timestamps: true,
+        max_depth: Some(1),
+        ..Options::default()
+    };
+    let mut store = Store::new(t.path().join("repo")).unwrap();
+    let a = publish_with(&src, &store, opt).unwrap();
+    // Level 1 ("a") lists its whole subtree as relative paths.
+    let dir_a = child(&mut store, a, "a");
+    let mut names = vec![];
+    let mut d = Directory::new(&mut store, dir_a).unwrap();
+    while let Some(e) = d.next(&mut store).unwrap() {
+        names.push(e.name);
+    }
+    assert_eq!(
+        names,
+        [
+            "b",
+            "b-sibling",
+            "b-sibling/x",
+            "b/c",
+            "b/c/deep",
+            "b/empty",
+            "top"
+        ]
+    );
+    let state = t.path().join("state");
+    let output = t.path().join("output");
+    sync_snapshot(&mut store, a, &state, &output).unwrap();
+    verify_tree(&mut store, a, &output).unwrap();
+    assert_eq!(fs::read(output.join("a/b/c/deep")).unwrap(), b"deep");
+    assert!(output.join("a/b/empty").is_dir());
+
+    // Deep changes are reported with their full paths.
+    fs::write(src.join("a/b/c/deep"), b"changed").unwrap();
+    fs::create_dir_all(src.join("a/b/new/deeper")).unwrap();
+    fs::write(src.join("a/b/new/deeper/file"), b"new").unwrap();
+    fs::remove_file(src.join("a/b-sibling/x")).unwrap();
+    let b = publish_with(&src, &store, opt).unwrap();
+    let report: BTreeSet<_> = changes(&mut store, a, b)
+        .into_iter()
+        .map(|c| (format!("{:?}", c.operation), c.path))
+        .collect();
+    for expected in [
+        ("Update", "a/b/c/deep"),
+        ("Add", "a/b/new"),
+        ("Add", "a/b/new/deeper"),
+        ("Add", "a/b/new/deeper/file"),
+        ("Delete", "a/b-sibling/x"),
+    ] {
+        assert!(
+            report.contains(&(expected.0.into(), expected.1.into())),
+            "{expected:?} in {report:?}"
+        );
+    }
+    sync_snapshot(&mut store, b, &state, &output).unwrap();
+    verify_tree(&mut store, b, &output).unwrap();
+    assert_eq!(
+        fs::read(output.join("a/b/new/deeper/file")).unwrap(),
+        b"new"
+    );
+    assert!(!output.join("a/b-sibling/x").exists());
+
+    // Unexpected files inside a listed subtree are found.
+    fs::write(output.join("a/b/c/stray"), b"?").unwrap();
+    assert!(verify_tree(&mut store, b, &output).is_err());
+    fs::remove_file(output.join("a/b/c/stray")).unwrap();
+
+    // Packages carry deep payloads at their relative paths.
+    let package = t.path().join("package");
+    export_incremental(
+        &mut store,
+        a,
+        b,
+        &t.path().join("export-state"),
+        &package,
+        &package.join("changes.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(package.join("files/a/b/new/deeper/file")).unwrap(),
+        b"new"
+    );
+    // A depth of zero would make the root a single listing.
+    assert!(
+        publish_with(
+            &src,
+            &store,
+            Options {
+                max_depth: Some(0),
+                ..opt
+            }
+        )
+        .is_err()
+    );
 }

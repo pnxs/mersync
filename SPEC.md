@@ -40,12 +40,13 @@ Use stable Rust; minimize dependencies. Prefer `blake3`, `serde`, `ciborium` or 
 
 - Directory objects contain deterministic, lexicographically sorted entries `(name, kind, child_hash, metadata)`; directory entries can be grouped into hierarchical pages when large. Directory metadata must be committed into the hash.
 - File objects contain `(file_size, file_digest, chunker_id, chunk_tree_root, selected_metadata)`.
-- Chunk list leaves contain ordered `(chunk_hash, length)` records; internal nodes contain `(child_hash, cumulative_byte_length, chunk_count)`. Use bounded fanout (e.g. 128) and deterministic grouping. Avoid an entire million-chunk list in memory.
+- Chunk list leaves contain ordered `(chunk_hash, length)` records; internal nodes contain `(child_hash, cumulative_byte_length, chunk_count)`. Use bounded fanout (128) and deterministic, content-defined grouping so edits do not shift later nodes. Avoid an entire million-chunk list in memory.
 - The source directory hierarchy defines the Merkle tree: each directory references its immediate files and subdirectories by hash, including empty directories. Build hashes bottom-up; a change affects the corresponding file/directory and its ancestors, while unrelated subtrees retain their hashes. Large-directory pages extend this hierarchy without changing logical paths.
 - Compare the root directory hashes referenced by the two Snapshots. Equal directory hashes skip the whole subtree without fetching its descendants. For changed directories, merge their sorted entries by name and recurse only into changed child directories. Enumerating an entirely added or removed subtree requires its metadata, but never requires downloading its old file content.
 - Emit deterministic ADD, UPDATE, and DELETE records with relative path and entry kind. Include old/new object IDs as applicable; added/updated file records also include target size and file digest. Renames are DELETE plus ADD in v1. Kind changes are DELETE of the old entry/subtree plus ADD of the new entry/subtree. Expand removed directories into explicit records for their descendant files and directories. Bound memory by streaming records rather than accumulating the entire change list.
 - If a file is unchanged, do not fetch its chunk tree. If changed, compare chunk-tree nodes when possible and check local object-store presence before downloading any data.
-- NOTE: ordinal fixed-fanout chunk trees may cascade changes after insertions. In MVP this is acceptable; benchmark it. A stable content-defined hierarchy can be a later enhancement.
+- Directory pages and chunk lists use content-defined boundaries (DESIGN.md), so an insertion or deletion only rewrites nearby nodes and their ancestors.
+- `publish --max-depth N` keeps separate directory nodes only down to depth N (root = 0, N >= 1); a directory at depth N lists its whole subtree as relative paths, with empty metadata-only objects for its subdirectories. Diffs skip pages that are identical in both snapshots.
 
 ## 6. Streaming Buzhash chunking
 

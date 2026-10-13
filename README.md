@@ -30,7 +30,7 @@ Published snapshot 94e7162f467b3eba6cd13726c7b0b84ab18caf2ec6bcf68f7bd777d1bb127
   time  0.16 s
 ```
 
-The printed hash is the snapshot root. Files must stay unchanged during scanning; use a filesystem snapshot or quiesce writers. Source and store must not overlap. Symlinks, special files and non-UTF-8 names are rejected. Executable bits and empty directories are preserved; add `--timestamps` to preserve mtime. Chunk parameters can be set with `--min-chunk`, `--max-chunk`, and `--mask-bits`.
+The printed hash is the snapshot root. Files must stay unchanged during scanning; use a filesystem snapshot or quiesce writers. Source and store must not overlap. Symlinks, special files and non-UTF-8 names are rejected. Executable bits and empty directories are preserved; add `--timestamps` to preserve mtime. `--max-depth N` keeps separate directory nodes only down to depth N (the root is 0): a directory at that depth lists its whole subtree, so trees with many small directories need fewer objects and lookups per change. Directory listings and chunk lists use content-defined page boundaries, so adding or removing a file, or inserting bytes into a file, only rewrites nearby pages. Chunk parameters can be set with `--min-chunk`, `--max-chunk`, and `--mask-bits`.
 
 The store keeps objects in immutable packs that clients fetch with HTTP Range requests, so publishing needs a few fsyncs per run and clients need few requests. Before reusing an object that already exists in the store, `publish` reads it back and compares it (`--verify-existing full`, the default). `--verify-existing fast` only compares the stored length. It is faster for republishing but cannot detect same-length corruption in the store.
 

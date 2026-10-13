@@ -69,6 +69,41 @@ impl Directory {
             metadata,
         })
     }
+    /// The page that would be entered next, if the following entries come from a page
+    /// not yet opened (a page boundary).
+    pub fn next_page(&self) -> Option<Id> {
+        for frame in self.frames.iter().rev() {
+            if !frame.entries.is_empty() {
+                return None;
+            }
+            if let Some(id) = frame.pages.front() {
+                return Some(*id);
+            }
+        }
+        None
+    }
+    /// Skip the page returned by `next_page` without reading it.
+    pub fn skip_page(&mut self) {
+        for frame in self.frames.iter_mut().rev() {
+            if frame.pages.pop_front().is_some() {
+                return;
+            }
+        }
+    }
+    /// The page (or directory object) that held the entry returned last.
+    pub fn page(&self) -> Option<Id> {
+        self.frames.last().map(|f| f.id)
+    }
+    /// Skip pages that are identical in `self` and `other`; with content-defined page
+    /// boundaries, unchanged runs of entries produce the same pages on both sides.
+    pub fn skip_common_pages(&mut self, other: &mut Self) {
+        while let (Some(a), Some(b)) = (self.next_page(), other.next_page())
+            && a == b
+        {
+            self.skip_page();
+            other.skip_page();
+        }
+    }
     pub fn next(&mut self, source: &mut dyn Source) -> Result<Option<Entry>> {
         loop {
             let Some(frame) = self.frames.last_mut() else {
@@ -226,6 +261,7 @@ fn compare(
             emit,
         )?;
     }
+    a.skip_common_pages(&mut b);
     let mut x = a.next(source)?;
     let mut y = b.next(source)?;
     while x.is_some() || y.is_some() {
@@ -270,6 +306,7 @@ fn compare(
                         )?;
                     }
                 }
+                a.skip_common_pages(&mut b);
                 x = a.next(source)?;
                 y = b.next(source)?;
             }

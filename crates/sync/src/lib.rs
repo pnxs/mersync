@@ -19,6 +19,9 @@ use std::{
 };
 use tree::{Change, Directory, Operation};
 
+/// Reserved directory for client configuration, metadata and recovery state.
+pub const STATE_DIR: &str = ".mersync";
+
 fn apply_metadata(path: &Path, metadata: &Metadata, file: bool) -> Result<()> {
     fs::set_permissions(
         path,
@@ -189,6 +192,52 @@ impl HardlinkCheck {
         Ok(())
     }
 }
+/// The structure of one directory listing. A listing at the publisher's depth limit
+/// holds its whole subtree: subdirectories appear as entries whose Directory object
+/// is empty and only carries metadata, followed by their contents as relative paths.
+#[derive(Default)]
+pub(crate) struct Listing {
+    /// Entries directly in the listed directory.
+    top: usize,
+    /// Directory entries handled inline, with their number of listed children.
+    dirs: BTreeMap<String, usize>,
+}
+impl Listing {
+    /// Register `name`; a relative path must follow its parent directory's entry.
+    pub(crate) fn add(&mut self, name: &str) -> Result<()> {
+        match name.rsplit_once('/') {
+            None => self.top += 1,
+            Some((parent, _)) => {
+                *self
+                    .dirs
+                    .get_mut(parent)
+                    .ok_or_else(|| invalid(format!("{name} is listed without its directory")))? += 1
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn add_dir(&mut self, name: &str) {
+        self.dirs.insert(name.to_owned(), 0);
+    }
+}
+/// Metadata of a Directory object that lists nothing (an empty directory, or a
+/// subdirectory of a flattened listing).
+pub(crate) fn empty_dir(source: &mut dyn Source, id: Id) -> Result<Option<Metadata>> {
+    match source.object(id)? {
+        Object::Directory {
+            metadata,
+            entries,
+            pages,
+        } => Ok((entries.is_empty() && pages.is_empty()).then_some(metadata)),
+        _ => Err(invalid("expected Directory")),
+    }
+}
+fn entry_count(path: &Path, skip_state: bool) -> Result<usize> {
+    Ok(fs::read_dir(path)?.try_fold(0, |n, e| {
+        let e = e?;
+        Ok::<_, std::io::Error>(n + usize::from(!(skip_state && e.file_name() == STATE_DIR)))
+    })?)
+}
 fn check_dir(
     source: &mut dyn Source,
     id: Id,
@@ -212,12 +261,14 @@ fn check_dir(
             path.display()
         )));
     }
-    let mut expected = 0;
+    let mut listing = Listing::default();
     while let Some(e) = d.next(source)? {
-        if depth == 0 && e.name == ".mersync" {
-            return Err(invalid("snapshot root contains reserved .mersync entry"));
+        if depth == 0 && (e.name == STATE_DIR || e.name.contains('/')) {
+            return Err(invalid(
+                "snapshot root contains the reserved .mersync entry or nested paths",
+            ));
         }
-        expected += 1;
+        listing.add(&e.name)?;
         let p = path.join(&e.name);
         let relative = if prefix.is_empty() {
             e.name.clone()
@@ -225,7 +276,23 @@ fn check_dir(
             format!("{prefix}/{}", e.name)
         };
         match e.kind {
-            Kind::Directory => check_dir(source, e.id, &p, depth + 1, &relative, links, content)?,
+            Kind::Directory => match empty_dir(source, e.id)? {
+                // Checked here: its children, if any, are in this listing.
+                Some(metadata) => {
+                    let m = fs::symlink_metadata(&p)?;
+                    if !m.is_dir()
+                        || mersync_publisher::selected(&m, metadata.mtime.is_some(), false)
+                            != metadata
+                    {
+                        return Err(invalid(format!(
+                            "directory type/metadata mismatch: {}",
+                            p.display()
+                        )));
+                    }
+                    listing.add_dir(&e.name);
+                }
+                None => check_dir(source, e.id, &p, depth + 1, &relative, links, content)?,
+            },
             Kind::File => {
                 if links.observe(e.hardlink.as_deref(), e.id, &relative, &p)? {
                     check_file(source, e.id, &p, content)?;
@@ -233,15 +300,15 @@ fn check_dir(
             }
         }
     }
-    let actual = fs::read_dir(path)?.try_fold(0, |n, e| {
-        let e = e?;
-        Ok::<_, std::io::Error>(n + usize::from(!(depth == 0 && e.file_name() == ".mersync")))
-    })?;
-    if actual != expected {
-        return Err(invalid(format!(
-            "unexpected directory entries: {}",
-            path.display()
-        )));
+    let unexpected = |p: &Path| invalid(format!("unexpected directory entries: {}", p.display()));
+    if entry_count(path, depth == 0)? != listing.top {
+        return Err(unexpected(path));
+    }
+    for (dir, children) in &listing.dirs {
+        let p = path.join(dir);
+        if entry_count(&p, false)? != *children {
+            return Err(unexpected(&p));
+        }
     }
     Ok(())
 }

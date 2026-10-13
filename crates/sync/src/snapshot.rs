@@ -43,7 +43,7 @@ impl MaterializedLinks {
 
 /// The installed snapshot recorded in `.mersync/root`, if any.
 pub fn active_root(output: &Path) -> Result<Option<Id>> {
-    let pointer = output.join(".mersync/root");
+    let pointer = output.join(STATE_DIR).join("root");
     if !pointer.exists() {
         return Ok(None);
     }
@@ -79,8 +79,11 @@ pub struct SyncResult {
 fn validate_root(source: &mut dyn Source, root: Id) -> Result<()> {
     let mut d = Directory::new(source, root)?;
     while let Some(e) = d.next(source)? {
-        if e.name == ".mersync" {
-            return Err(invalid("snapshot root contains reserved .mersync entry"));
+        // Root entries are installed one by one, so they must be plain names.
+        if e.name == STATE_DIR || e.name.contains('/') {
+            return Err(invalid(
+                "snapshot root contains the reserved .mersync entry or nested paths",
+            ));
         }
     }
     Ok(())
@@ -206,7 +209,11 @@ fn stage_dir(
         None => None,
     };
     let mut bytes = 0u64;
+    let mut listing = Listing::default();
+    // Directories listed inline get their metadata after all entries, deepest first.
+    let mut inline_dirs = vec![];
     while let Some(e) = new_dir.next(source)? {
+        listing.add(&e.name)?;
         while old_entry.as_ref().is_some_and(|o| o.name < e.name) {
             old_entry = old_dir.as_mut().unwrap().next(source)?;
         }
@@ -215,10 +222,22 @@ fn stage_dir(
             .filter(|o| o.name == e.name && o.kind == e.kind)
             .cloned();
         let old = old_entry.as_ref().map(|o| o.id);
+        // An entry from a page shared with the installed snapshot is unchanged around
+        // it, so its kept file is trusted like one in an unchanged directory.
+        let same_page =
+            old_entry.is_some() && old_dir.as_ref().and_then(|d| d.page()) == new_dir.page();
         let p = stage.join(&e.name);
         let original = original.join(&e.name);
         let written = match e.kind {
-            Kind::Directory => stage_dir(source, e.id, old, &original, &p, depth + 1, links)?,
+            Kind::Directory => match empty_dir(source, e.id)? {
+                Some(metadata) => {
+                    ensure_dir(&p)?;
+                    listing.add_dir(&e.name);
+                    inline_dirs.push((p.clone(), metadata));
+                    0
+                }
+                None => stage_dir(source, e.id, old, &original, &p, depth + 1, links)?,
+            },
             Kind::File if links.link(e.hardlink.as_deref(), e.id, &p)? => {
                 tracing::trace!("{}: linked into its hardlink group", links.show(&p));
                 0
@@ -228,7 +247,9 @@ fn stage_dir(
                 if !links.heal
                     && old == Some(e.id)
                     && old_entry.as_ref().is_some_and(|o| o.hardlink == e.hardlink)
-                    && (!changed || kept_file_matches(source, e.id, &original, links, &p)?) =>
+                    && (!changed
+                        || same_page
+                        || kept_file_matches(source, e.id, &original, links, &p)?) =>
             {
                 tracing::trace!("{}: unchanged, kept", links.show(&p));
                 fs::hard_link(&original, &p)?;
@@ -249,6 +270,9 @@ fn stage_dir(
         bytes = bytes
             .checked_add(written)
             .ok_or_else(|| invalid("written bytes overflow"))?;
+    }
+    for (path, metadata) in inline_dirs.iter().rev() {
+        apply_metadata(path, metadata, false)?;
     }
     apply_metadata(stage, &new_dir.metadata, false)?;
     Ok(bytes)
@@ -364,14 +388,13 @@ pub fn sync_snapshot(
     ensure_dir(output)?;
     let state = state.canonicalize()?;
     let output = output.canonicalize()?;
-    if (state.starts_with(&output) && state != output.join(".mersync"))
-        || output.starts_with(&state)
+    if (state.starts_with(&output) && state != output.join(STATE_DIR)) || output.starts_with(&state)
     {
         return Err(invalid(
             "state/output must not overlap except for output/.mersync",
         ));
     }
-    let meta = output.join(".mersync");
+    let meta = output.join(STATE_DIR);
     ensure_dir(&meta)?;
     let _state_lock = lock(&state)?;
     let _output_lock = if state != meta {
@@ -416,7 +439,7 @@ pub fn sync_snapshot(
         Some(_) => true,
         None => {
             for e in fs::read_dir(&output)? {
-                if e?.file_name() != ".mersync" {
+                if e?.file_name() != STATE_DIR {
                     return Err(invalid("output contains unmanaged files"));
                 }
             }
@@ -511,7 +534,7 @@ mod tests {
             let t = tempfile::tempdir().unwrap();
             let src = t.path().join("source");
             let output = t.path().join("output");
-            let meta = output.join(".mersync");
+            let meta = output.join(STATE_DIR);
             fs::create_dir_all(src.join("stable")).unwrap();
             fs::write(src.join("stable/file"), b"same").unwrap();
             fs::hard_link(src.join("stable/file"), src.join("stable-alias")).unwrap();
@@ -606,7 +629,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let src = t.path().join("source");
         let output = t.path().join("output");
-        let state = output.join(".mersync");
+        let state = output.join(STATE_DIR);
         fs::create_dir_all(&src).unwrap();
         fs::create_dir_all(&output).unwrap();
         fs::write(output.join("mine"), b"keep").unwrap();
@@ -614,7 +637,7 @@ mod tests {
         let root = mersync_publisher::publish(&src, &store, Default::default(), false).unwrap();
         assert!(sync_snapshot(&mut store, root, &state, &output).is_err());
         assert_eq!(fs::read(output.join("mine")).unwrap(), b"keep");
-        fs::create_dir(src.join(".mersync")).unwrap();
+        fs::create_dir(src.join(STATE_DIR)).unwrap();
         let root = mersync_publisher::publish(&src, &store, Default::default(), false).unwrap();
         assert!(
             sync_snapshot(&mut store, root, &state, &output)

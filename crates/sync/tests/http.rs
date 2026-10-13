@@ -254,9 +254,12 @@ fn chunk_leaves(repo: &Store, file: Id) -> Vec<mersync_core::Chunk> {
     else {
         panic!()
     };
-    let Object::ChunkListNode { leaves, .. } = repo.object(chunks).unwrap() else {
-        panic!()
-    };
+    let mut leaves = vec![];
+    tree::chunks(&mut repo.clone(), chunks, |_, id, length| {
+        leaves.push(mersync_core::Chunk { id, length });
+        Ok(())
+    })
+    .unwrap();
     leaves
 }
 #[test]

@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use mersync_core::{Id, Kind, Object, OrInvalid, Params, Result, invalid};
 use mersync_store::{Store, Verify, ensure_dir, lock};
-use mersync_sync::{Config, tree::Operation};
+use mersync_sync::{Config, STATE_DIR, tree::Operation};
 use mersync_transport::{Metrics, Source, UrlSource, check_url};
 use serde_json::json;
 use std::{
@@ -42,6 +42,7 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+
 #[derive(Clone, Copy, ValueEnum)]
 enum VerifyExisting {
     /// Read existing objects back and compare their bytes before reuse.
@@ -49,6 +50,7 @@ enum VerifyExisting {
     /// Reuse existing objects whose stored length matches, without reading them.
     Fast,
 }
+
 #[derive(Subcommand)]
 enum Command {
     /// Create a directory that follows a store, and sync it for the first time.
@@ -109,6 +111,11 @@ enum Command {
         /// Preserve modification times.
         #[arg(long)]
         timestamps: bool,
+        /// Keep separate directory nodes only down to this depth (the root is 0); a
+        /// directory at this depth lists its whole subtree, so deep trees need fewer
+        /// objects and lookups.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        max_depth: Option<u64>,
         /// How objects already in the store are checked before reuse.
         #[arg(long, value_enum, default_value = "full")]
         verify_existing: VerifyExisting,
@@ -158,12 +165,14 @@ struct Workdir {
     state: PathBuf,
     config: Config,
 }
+
 impl Workdir {
     /// The nearest directory at or above `start` that contains `.mersync/config.json`.
     fn find(start: &Path) -> Result<Self> {
         let start = start.canonicalize()?;
+
         for dir in start.ancestors() {
-            let state = dir.join(".mersync");
+            let state = dir.join(STATE_DIR);
             if let Some(config) = Config::load(&state)? {
                 let output = config.output_dir(&state)?;
                 if output != dir {
@@ -173,6 +182,7 @@ impl Workdir {
                         output.display()
                     )));
                 }
+
                 return Ok(Self {
                     output: dir.to_owned(),
                     state,
@@ -180,24 +190,28 @@ impl Workdir {
                 });
             }
         }
+
         Err(invalid(format!(
             "{} is not inside a mersync directory; use `mersync clone URL DIR`",
             start.display()
         )))
     }
+
     /// Create (or reuse) `.mersync` in `dir`, updating the store if one is given.
     fn init(dir: &Path, url: Option<String>, allow_http: bool) -> Result<Self> {
         ensure_dir(dir)?;
         let output = dir.canonicalize()?;
-        let state = output.join(".mersync");
+        let state = output.join(STATE_DIR);
         let _guard = lock(&state)?;
         let mut config = Config::bind(&state, &output)?;
+
         if let Some(url) = url {
             check_url(&url, allow_http)?;
             config.url = Some(url);
             config.allow_http = allow_http;
             config.save(&state)?;
         }
+
         Store::metadata(&state)?;
         Ok(Self {
             output,
@@ -205,6 +219,8 @@ impl Workdir {
             config,
         })
     }
+
+    /// Returns the configured source URL
     fn source(&self) -> Result<UrlSource> {
         let url = self.config.url.as_deref().ok_or_else(|| {
             invalid("no store configured; run `mersync init --url URL` in this directory")
@@ -212,6 +228,7 @@ impl Workdir {
         UrlSource::new(url, Store::metadata(&self.state)?, self.config.allow_http)
     }
 }
+
 fn resolve(source: &mut UrlSource, target: &str) -> Result<Id> {
     if target == "latest" {
         source.latest()
@@ -234,9 +251,11 @@ fn bytes(n: u64) -> String {
         format!("{value:.1} {}", UNITS[unit])
     }
 }
+
 fn seconds(started: Instant) -> String {
     format!("{:.2} s", started.elapsed().as_secs_f64())
 }
+
 fn plural(n: u64, word: &str) -> String {
     match (n, word.strip_suffix('y')) {
         (1, _) => format!("{n} {word}"),
@@ -525,21 +544,31 @@ fn dir_node(
     // Prefetching would fetch file objects that a directories-only view never shows.
     let mut dir = mersync_sync::tree::Directory::open(source, id, opt.files)?;
     let (mut files, mut dirs, mut children) = (0u64, 0u64, vec![]);
+    let mut parents = std::collections::BTreeSet::new();
     while let Some(e) = dir.next(source)? {
         match e.kind {
             Kind::Directory => dirs += 1,
             Kind::File => files += 1,
         }
+        if let Some((parent, _)) = e.name.rsplit_once('/') {
+            parents.insert(parent.to_owned());
+        }
         if expand && (e.kind == Kind::Directory || opt.files) {
             children.push(entry_node(source, e, level, opt)?);
         }
     }
-    let mut node = leaf(
-        name,
-        "dir",
-        id,
-        format!("{}, {}", plural(dirs, "directory"), plural(files, "file")),
-    );
+    // A directory published at the depth limit lists its whole subtree; its
+    // subdirectories' contents appear in that listing rather than below them.
+    for child in &mut children {
+        if child.name.as_ref().is_some_and(|n| parents.contains(n)) {
+            child.detail = "contents listed in its parent".into();
+        }
+    }
+    let mut detail = format!("{}, {}", plural(dirs, "directory"), plural(files, "file"));
+    if !parents.is_empty() {
+        detail += " in its whole subtree";
+    }
+    let mut node = leaf(name, "dir", id, detail);
     node.children = children;
     Ok(node)
 }
@@ -638,45 +667,43 @@ fn path_in_tree(output: &Path, cwd: &Path, path: &Path) -> Result<PathBuf> {
 }
 /// Show `path` (relative to the snapshot root) of snapshot `id`.
 fn tree_of(source: &mut dyn Source, id: Id, path: &Path, opt: &TreeOptions) -> Result<Node> {
-    let (mut node_id, _) = mersync_sync::tree::snapshot(source, id)?;
-    let mut kind = Kind::Directory;
-    let mut name = "/".to_owned();
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(part) => {
-                let part = part.to_str().ok_or_else(|| invalid("non-UTF-8 path"))?;
-                if kind != Kind::Directory {
-                    return Err(invalid(format!("{name} is not a directory")));
-                }
-                let mut dir = mersync_sync::tree::Directory::new(source, node_id)?;
-                let mut found = None;
-                while let Some(e) = dir.next(source)? {
-                    if e.name == part {
-                        found = Some(e);
-                        break;
-                    }
-                }
-                let e = found.ok_or_else(|| {
-                    invalid(format!("{} is not in snapshot {id}", path.display()))
-                })?;
-                (node_id, kind, name) = (e.id, e.kind, e.name);
-            }
-            std::path::Component::CurDir | std::path::Component::RootDir => {}
-            _ => return Err(invalid(format!("unsupported path {}", path.display()))),
-        }
+    let (root, _) = mersync_sync::tree::snapshot(source, id)?;
+    let parts: Vec<&str> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(p) => p.to_str(),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        let node = dir_node(source, root, Some("/".into()), 0, opt)?;
+        return snapshot_node(source, id, node);
     }
-    match kind {
-        // A single file is shown with its chunks.
-        Kind::File => file_node(source, node_id, Some(path.display().to_string()), true, opt),
-        Kind::Directory
-            if path
-                .components()
-                .all(|c| !matches!(c, std::path::Component::Normal(_))) =>
-        {
-            let root = dir_node(source, node_id, Some(name), 0, opt)?;
-            snapshot_node(source, id, root)
+    let missing = || invalid(format!("{} is not in snapshot {id}", path.display()));
+    let (mut dir, mut rest) = (root, parts.join("/"));
+    loop {
+        // An entry may name the whole remaining path (inside a listing published at the
+        // depth limit) or a directory to descend into.
+        let mut listing = mersync_sync::tree::Directory::open(source, dir, false)?;
+        let mut next = None;
+        while let Some(e) = listing.next(source)? {
+            if e.name == rest {
+                return match e.kind {
+                    Kind::File => {
+                        file_node(source, e.id, Some(path.display().to_string()), true, opt)
+                    }
+                    Kind::Directory => {
+                        dir_node(source, e.id, Some(path.display().to_string()), 0, opt)
+                    }
+                };
+            }
+            if e.kind == Kind::Directory && rest.starts_with(&format!("{}/", e.name)) {
+                next = Some(e);
+            }
         }
-        Kind::Directory => dir_node(source, node_id, Some(path.display().to_string()), 0, opt),
+        let e = next.ok_or_else(missing)?;
+        rest = rest[e.name.len() + 1..].to_owned();
+        dir = e.id;
     }
 }
 fn render_tree(
@@ -755,7 +782,7 @@ fn run(cli: Cli) -> Result<()> {
             allow_http,
         } => {
             let path = here(directory.unwrap_or_default());
-            if let Some(Config { url: Some(old), .. }) = Config::load(&path.join(".mersync"))? {
+            if let Some(Config { url: Some(old), .. }) = Config::load(&path.join(STATE_DIR))? {
                 return Err(invalid(format!(
                     "{} already follows {old}; run `mersync sync` there",
                     path.display()
@@ -874,6 +901,7 @@ fn run(cli: Cli) -> Result<()> {
             max_chunk,
             mask_bits,
             timestamps,
+            max_depth,
             verify_existing,
         } => {
             let (source, store_path) = (here(source), here(store));
@@ -881,16 +909,19 @@ fn run(cli: Cli) -> Result<()> {
                 VerifyExisting::Full => Verify::Full,
                 VerifyExisting::Fast => Verify::Fast,
             });
-            let id = mersync_publisher::publish(
+            let id = mersync_publisher::publish_with(
                 &source,
                 &store,
-                Params {
-                    version: 1,
-                    min: min_chunk,
-                    max: max_chunk,
-                    mask_bits,
+                mersync_publisher::Options {
+                    params: Params {
+                        version: 1,
+                        min: min_chunk,
+                        max: max_chunk,
+                        mask_bits,
+                    },
+                    timestamps,
+                    max_depth: max_depth.map(|d| d as usize),
                 },
-                timestamps,
             )?;
             out.emit(
                 json!({"root": id, "seconds": started.elapsed().as_secs_f64()}),

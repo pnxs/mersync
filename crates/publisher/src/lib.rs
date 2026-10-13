@@ -104,17 +104,42 @@ impl Hardlinks {
     }
 }
 
-/// Builds a bounded-fanout tree bottom-up: items are grouped into leaf nodes of at
-/// most `FANOUT`, and node references into parent nodes, writing each node as soon
-/// as it fills. `finish` returns the references of the top level for the caller to
-/// close the tree.
+/// Key deciding page boundaries (see `mersync_core::page_boundary`).
+trait PageKey {
+    fn page_key(&self) -> &[u8];
+}
+impl PageKey for Entry {
+    fn page_key(&self) -> &[u8] {
+        self.name.as_bytes()
+    }
+}
+impl PageKey for Chunk {
+    fn page_key(&self) -> &[u8] {
+        &self.id.0
+    }
+}
+impl PageKey for Branch {
+    fn page_key(&self) -> &[u8] {
+        &self.id.0
+    }
+}
+impl PageKey for Id {
+    fn page_key(&self) -> &[u8] {
+        &self.0
+    }
+}
+/// Builds a bounded-fanout tree bottom-up: items are grouped into leaf nodes, and node
+/// references into parent nodes, writing each node as soon as it closes. A node closes
+/// at a content-defined boundary or at `FANOUT` members, so edits only regroup nearby
+/// nodes. `finish` returns the references of the top level for the caller to close
+/// the tree.
 struct Fanout<L, R, FL, FB> {
     leaves: Vec<L>,
     levels: Vec<Vec<R>>,
     leaf: FL,
     branch: FB,
 }
-impl<L, R, FL, FB> Fanout<L, R, FL, FB>
+impl<L: PageKey, R: PageKey, FL, FB> Fanout<L, R, FL, FB>
 where
     FL: FnMut(Vec<L>) -> Result<R>,
     FB: FnMut(Vec<R>) -> Result<R>,
@@ -128,8 +153,9 @@ where
         }
     }
     fn add(&mut self, item: L) -> Result<()> {
+        let boundary = mersync_core::page_boundary(item.page_key(), 0);
         self.leaves.push(item);
-        if self.leaves.len() == FANOUT {
+        if boundary || self.leaves.len() == FANOUT {
             self.flush()?;
         }
         Ok(())
@@ -145,8 +171,9 @@ where
         if self.levels.len() <= level {
             self.levels.push(vec![]);
         }
+        let boundary = mersync_core::page_boundary(node.page_key(), level + 1);
         self.levels[level].push(node);
-        if self.levels[level].len() == FANOUT {
+        if boundary || self.levels[level].len() == FANOUT {
             let node = (self.branch)(std::mem::take(&mut self.levels[level]))?;
             self.push(node, level + 1)?;
         }
@@ -341,14 +368,24 @@ struct Published {
     linked: bool,
     metadata: fs::Metadata,
 }
+/// Publishing settings shared by the whole tree.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    pub params: Params,
+    /// Preserve modification times.
+    pub timestamps: bool,
+    /// Directories at this depth (the root is 0) list their whole subtree as relative
+    /// paths instead of referring to separate directory objects.
+    pub max_depth: Option<usize>,
+}
 fn publish_dir(
     path: &Path,
     store: &Store,
-    params: Params,
-    timestamps: bool,
+    opt: Options,
     depth: usize,
     links: &mut Hardlinks,
 ) -> Result<Published> {
+    let (params, timestamps) = (opt.params, opt.timestamps);
     if depth > MAX_DEPTH {
         return Err(invalid("source depth limit"));
     }
@@ -382,47 +419,76 @@ fn publish_dir(
             runs.push(p);
             Ok(())
         };
-        for e in fs::read_dir(path)? {
-            let e = e?;
-            let name = e
-                .file_name()
-                .to_str()
-                .ok_or_else(|| invalid("non-UTF-8 name"))?
-                .to_owned();
-            mersync_core::name_valid(&name)?;
-            let typ = e.file_type()?;
-            let child = e.path();
-            let (kind, id, hardlink) = if typ.is_dir() {
-                let id = if let Some((metadata, id)) = links.reuse.remove(&child) {
-                    if !unchanged(&metadata, &fs::symlink_metadata(&child)?) {
-                        return Err(invalid("source directory changed"));
-                    }
-                    id
+        // At the depth limit the whole subtree is listed here: each subdirectory becomes
+        // an entry holding its metadata, followed by its contents as relative paths.
+        let flatten = opt.max_depth.is_some_and(|max| depth >= max);
+        let mut dirs = vec![(path.to_owned(), String::new(), before.clone())];
+        while let Some((dir, prefix, dir_before)) = dirs.pop() {
+            for e in fs::read_dir(&dir)? {
+                let e = e?;
+                let name = e
+                    .file_name()
+                    .to_str()
+                    .ok_or_else(|| invalid("non-UTF-8 name"))?
+                    .to_owned();
+                mersync_core::name_valid(&name)?;
+                let name = if prefix.is_empty() {
+                    name
                 } else {
-                    let sub = publish_dir(&child, store, params, timestamps, depth + 1, links)?;
-                    linked |= sub.linked;
-                    if !links.resolved && !sub.linked {
-                        link_free.push((child, sub.metadata, sub.id));
-                    }
-                    sub.id
+                    format!("{prefix}/{name}")
                 };
-                (Kind::Directory, id, None)
-            } else if typ.is_file() {
-                let (id, hardlink, multiple) =
-                    publish_file(&child, store, params, timestamps, links)?;
-                linked |= multiple;
-                (Kind::File, id, hardlink)
-            } else {
-                return Err(invalid("symlink/special source file unsupported"));
-            };
-            buffer.push(Entry {
-                name,
-                kind,
-                id,
-                hardlink,
-            });
-            if buffer.len() == SORT_RUN {
-                flush(&mut buffer, &mut runs)?;
+                let typ = e.file_type()?;
+                let child = e.path();
+                let (kind, id, hardlink) = if typ.is_dir() && flatten {
+                    if depth + name.split('/').count() > MAX_DEPTH {
+                        return Err(invalid("source depth limit"));
+                    }
+                    let meta = fs::symlink_metadata(&child)?;
+                    if !meta.is_dir() {
+                        return Err(invalid("source directory type changed"));
+                    }
+                    let id = store.put_object(&Object::Directory {
+                        metadata: selected(&meta, timestamps, false),
+                        entries: vec![],
+                        pages: vec![],
+                    })?;
+                    dirs.push((child, name.clone(), meta));
+                    (Kind::Directory, id, None)
+                } else if typ.is_dir() {
+                    let id = if let Some((metadata, id)) = links.reuse.remove(&child) {
+                        if !unchanged(&metadata, &fs::symlink_metadata(&child)?) {
+                            return Err(invalid("source directory changed"));
+                        }
+                        id
+                    } else {
+                        let sub = publish_dir(&child, store, opt, depth + 1, links)?;
+                        linked |= sub.linked;
+                        if !links.resolved && !sub.linked {
+                            link_free.push((child, sub.metadata, sub.id));
+                        }
+                        sub.id
+                    };
+                    (Kind::Directory, id, None)
+                } else if typ.is_file() {
+                    let (id, hardlink, multiple) =
+                        publish_file(&child, store, params, timestamps, links)?;
+                    linked |= multiple;
+                    (Kind::File, id, hardlink)
+                } else {
+                    return Err(invalid("symlink/special source file unsupported"));
+                };
+                buffer.push(Entry {
+                    name,
+                    kind,
+                    id,
+                    hardlink,
+                });
+                if buffer.len() == SORT_RUN {
+                    flush(&mut buffer, &mut runs)?;
+                }
+            }
+            if !prefix.is_empty() && !unchanged(&dir_before, &fs::symlink_metadata(&dir)?) {
+                return Err(invalid("source directory changed"));
             }
         }
         // Entries are grouped into neutral-metadata pages; the directory object
@@ -512,25 +578,36 @@ fn publish_dir(
     })
 }
 /// Publish the source tree's root directory and report whether it declares hardlinks.
-fn publish_root(
-    source: &Path,
-    store: &Store,
-    params: Params,
-    timestamps: bool,
-) -> Result<(Id, bool)> {
+fn publish_root(source: &Path, store: &Store, opt: Options) -> Result<(Id, bool)> {
     let mut links = Hardlinks::new(source);
-    let discovered = publish_dir(source, store, params, timestamps, 0, &mut links)?;
+    let discovered = publish_dir(source, store, opt, 0, &mut links)?;
     if !links.resolve() {
         return Ok((discovered.id, false));
     }
-    let root = publish_dir(source, store, params, timestamps, 0, &mut links)?;
+    let root = publish_dir(source, store, opt, 0, &mut links)?;
     if !links.remaining.is_empty() {
         return Err(invalid("source hardlinks disappeared"));
     }
     Ok((root.id, true))
 }
 pub fn publish(source: &Path, store: &Store, params: Params, timestamps: bool) -> Result<Id> {
+    publish_with(
+        source,
+        store,
+        Options {
+            params,
+            timestamps,
+            max_depth: None,
+        },
+    )
+}
+pub fn publish_with(source: &Path, store: &Store, opt: Options) -> Result<Id> {
+    let params = opt.params;
     params.validate()?;
+    if opt.max_depth == Some(0) {
+        // Root entries are installed one by one, so the root itself stays a directory.
+        return Err(invalid("max depth must be at least 1"));
+    }
     let source = source.canonicalize()?;
     let root = store.root.canonicalize()?;
     if source.starts_with(&root) || root.starts_with(&source) {
@@ -538,7 +615,7 @@ pub fn publish(source: &Path, store: &Store, params: Params, timestamps: bool) -
     }
     let _guard = store.writer_lock()?;
     let store = store.publication_batch()?;
-    let (root, hardlinks) = publish_root(&source, &store, params, timestamps)?;
+    let (root, hardlinks) = publish_root(&source, &store, opt)?;
     let id = store.put_object(&Object::Snapshot {
         root,
         params,
@@ -589,8 +666,15 @@ mod tests {
         for timestamps in [false, true] {
             // Standalone writes make every object durable on its own.
             let standalone = Store::new(t.path().join(format!("standalone-{timestamps}"))).unwrap();
-            let (dir, hardlinks) =
-                publish_root(&src, &standalone, Params::default(), timestamps).unwrap();
+            let (dir, hardlinks) = publish_root(
+                &src,
+                &standalone,
+                Options {
+                    timestamps,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
             assert!(hardlinks);
             let expected = standalone
                 .put_object(&Object::Snapshot {
@@ -637,13 +721,13 @@ mod tests {
         let store = Store::new(t.path().join("store")).unwrap();
         let batch = store.publication_batch().unwrap();
         let mut links = Hardlinks::new(&src);
-        let first = publish_dir(&src, &batch, Params::default(), false, 0, &mut links).unwrap();
+        let first = publish_dir(&src, &batch, Options::default(), 0, &mut links).unwrap();
         assert!(first.linked);
         // Only link-free children of revisited directories are kept for reuse.
         let reused: Vec<_> = links.reuse.keys().cloned().collect();
         assert_eq!(reused, vec![src.join("a/free"), src.join("wide")]);
         assert!(links.resolve());
-        let second = publish_dir(&src, &batch, Params::default(), false, 0, &mut links).unwrap();
+        let second = publish_dir(&src, &batch, Options::default(), 0, &mut links).unwrap();
         assert!(links.remaining.is_empty() && links.reuse.is_empty());
         assert_ne!(first.id, second.id);
         drop(batch);
@@ -657,6 +741,69 @@ mod tests {
                 .unwrap()
                 .count(),
             0
+        );
+    }
+
+    /// Every object ID listed by the store's indexes.
+    fn stored(store: &Store) -> std::collections::BTreeSet<Id> {
+        store
+            .index_list()
+            .unwrap()
+            .iter()
+            .flat_map(|n| store.pack_index_file(*n).unwrap().entries)
+            .map(|(id, _)| id)
+            .collect()
+    }
+    fn count(store: &Store, ids: &std::collections::BTreeSet<Id>, kind: &str) -> usize {
+        ids.iter()
+            .filter(|id| {
+                matches!(
+                    (kind, store.object(**id)),
+                    ("dir", Ok(Object::Directory { .. }))
+                        | ("chunks", Ok(Object::ChunkListNode { .. }))
+                )
+            })
+            .count()
+    }
+    #[test]
+    fn inserting_an_entry_or_bytes_only_rewrites_nearby_pages() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("source");
+        fs::create_dir_all(src.join("wide")).unwrap();
+        for i in 0..3000 {
+            fs::write(src.join(format!("wide/{i:05}")), i.to_string()).unwrap();
+        }
+        // About 10,000 chunks of 64-256 bytes: several levels of chunk lists.
+        let params = Params {
+            min: 64,
+            max: 256,
+            mask_bits: 7,
+            ..Params::default()
+        };
+        let mut big = mersync_testkit::pseudo_random(5, 1 << 20);
+        fs::write(src.join("big"), &big).unwrap();
+        let store = Store::new(t.path().join("store")).unwrap();
+        publish(&src, &store, params, false).unwrap();
+        let before = stored(&store);
+        assert!(count(&store, &before, "dir") > 3000 / FANOUT);
+        assert!(count(&store, &before, "chunks") > 100);
+        fs::write(src.join("wide/01500a"), b"inserted").unwrap();
+        big.splice(1000..1000, *b"inserted bytes");
+        fs::write(src.join("big"), &big).unwrap();
+        publish(&src, &store, params, false).unwrap();
+        let new: std::collections::BTreeSet<_> =
+            stored(&store).difference(&before).copied().collect();
+        // A leaf page, its parent page, the directory and the root directory.
+        assert!(
+            count(&store, &new, "dir") <= 5,
+            "{} directory objects",
+            count(&store, &new, "dir")
+        );
+        // The changed leaf list(s) plus their parents, not every later list.
+        assert!(
+            count(&store, &new, "chunks") <= 6,
+            "{} chunk lists",
+            count(&store, &new, "chunks")
         );
     }
 
@@ -697,7 +844,7 @@ mod tests {
         ));
         let src = t.path().join("one");
         let mut links = Hardlinks::new(&src);
-        publish_dir(&src, &store, Params::default(), false, 0, &mut links).unwrap();
+        publish_dir(&src, &store, Options::default(), 0, &mut links).unwrap();
         assert!(links.resolve());
         let meta = fs::symlink_metadata(src.join("dir-")).unwrap();
         assert_eq!(
@@ -725,7 +872,7 @@ mod tests {
         fs::hard_link(src.join("a"), src.join("b")).unwrap();
         let store = Store::new(t.path().join("store")).unwrap();
         let mut links = Hardlinks::new(&src);
-        publish_dir(&src, &store, Params::default(), false, 0, &mut links).unwrap();
+        publish_dir(&src, &store, Options::default(), 0, &mut links).unwrap();
         assert!(links.resolve());
         fs::remove_file(src.join("b")).unwrap();
         fs::write(src.join("b"), b"same").unwrap();

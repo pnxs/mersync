@@ -1,3 +1,4 @@
+use mersync_sync::STATE_DIR;
 use std::{fs, path::Path, process::Command};
 
 /// Run mersync in `cwd`; returns stdout, panicking with stderr on failure.
@@ -88,6 +89,19 @@ fn publish_diff_inspect_gc_and_help_print_text() {
     );
     assert!(file.contains("1 B at 0"), "{file}");
     assert!(fails(cwd, &["tree", "--store", "repo", "missing"]).contains("is not in snapshot"));
+    // A store published with a depth limit lists deep paths in one directory.
+    fs::create_dir_all(cwd.join("deep/x/y")).unwrap();
+    fs::write(cwd.join("deep/x/y/z"), b"z").unwrap();
+    mersync(cwd, &["-q", "publish", "--max-depth", "1", "deep", "flat"]);
+    let listing = mersync(cwd, &["tree", "--store", "flat", "--files"]);
+    assert!(listing.contains("y/z  file "), "{listing}");
+    assert!(listing.contains("in its whole subtree"), "{listing}");
+    let deep = mersync(cwd, &["tree", "--store", "flat", "x/y/z"]);
+    assert!(
+        deep.starts_with("x/y/z  file ") && deep.contains("chunk "),
+        "{deep}"
+    );
+    assert!(fails(cwd, &["publish", "--max-depth", "0", "deep", "flat"]).contains("0"));
     assert_eq!(json(cwd, &["tree", "--store", "repo"])["kind"], "snapshot");
     let help = mersync(cwd, &["--help"]);
     for command in ["clone", "sync", "export", "publish", "inspect"] {
@@ -214,7 +228,7 @@ fn clone_then_sync_update_rollback_and_export() {
     assert!(mersync(&output, &["sync", "--target", &to]).contains("is up to date"));
     mersync(&output, &["sync", "--target", &from]);
     assert_eq!(fs::read(output.join("hello")).unwrap(), b"old");
-    let state_names: std::collections::BTreeSet<_> = fs::read_dir(output.join(".mersync"))
+    let state_names: std::collections::BTreeSet<_> = fs::read_dir(output.join(STATE_DIR))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm"))
@@ -232,7 +246,7 @@ fn clone_then_sync_update_rollback_and_export() {
         .map(str::to_owned)
         .collect()
     );
-    let cache = mersync_store::Store::metadata(output.join(".mersync")).unwrap();
+    let cache = mersync_store::Store::metadata(output.join(STATE_DIR)).unwrap();
     // Only the installed snapshot is kept, not every snapshot synced before.
     assert_eq!(cache.retained().unwrap(), vec![from.parse().unwrap()]);
     let metadata_bytes: u64 = cache
@@ -244,7 +258,8 @@ fn clone_then_sync_update_rollback_and_export() {
     assert!(metadata_bytes < big.len() as u64 / 100);
     // The directory records itself relative to .mersync, so it can be moved.
     let config: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join(".mersync/config.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(output.join(STATE_DIR).join("config.json")).unwrap())
+            .unwrap();
     assert_eq!(config["output"], "..");
     let output = cwd.join("moved");
     fs::rename(cwd.join("installed"), &output).unwrap();

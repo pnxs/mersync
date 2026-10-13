@@ -88,6 +88,27 @@ pub fn pack_hasher() -> blake3::Hasher {
     h.update(b"mersync\0pack\0v2\0");
     h
 }
+/// Average number of entries per page (directory pages and chunk lists): a page ends
+/// after an item whose key hashes to a multiple of this, or at `FANOUT` items.
+pub const PAGE_TARGET: u32 = 64;
+/// Whether a page ends after the item with `key` at `level` (0 = leaf pages). Keys
+/// are entry names, chunk IDs or child node IDs, so inserting or removing an item
+/// only regroups its neighbourhood instead of shifting every later page.
+pub fn page_boundary(key: &[u8], level: usize) -> bool {
+    let mut h = blake3::Hasher::new();
+    h.update(b"mersync\0page\0v1\0");
+    h.update(&(level as u64).to_be_bytes());
+    h.update(key);
+    let b = h.finalize();
+    u32::from_be_bytes(b.as_bytes()[..4].try_into().unwrap()) % PAGE_TARGET == 0
+}
+/// A relative path of valid names, as used by entries of flattened directories.
+pub fn path_valid(path: &str) -> Result<()> {
+    if path.split('/').count() > MAX_DEPTH + 1 {
+        return Err(invalid("path too deep"));
+    }
+    path.split('/').try_for_each(name_valid)
+}
 pub fn name_valid(name: &str) -> Result<()> {
     if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
         return Err(invalid("unsafe path component"));
@@ -240,7 +261,7 @@ impl Object {
                 }
                 let mut last: Option<&str> = None;
                 for e in entries {
-                    name_valid(&e.name)?;
+                    path_valid(&e.name)?;
                     if let Some(anchor) = &e.hardlink {
                         if e.kind != Kind::File || anchor.split('/').count() > MAX_DEPTH + 1 {
                             return Err(invalid("invalid hardlink entry"));
