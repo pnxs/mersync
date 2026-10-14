@@ -68,7 +68,7 @@ def main():
             path = src / f'd{i // 1000:04}' / f'f{i:08}'
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(b'unchanged-small-file\n')
-        run('small-files-publish-A', 'publish', src, repo)
+        run('small-files-publish-A', 'store', 'publish', src, repo)
         handler = functools.partial(Static, directory=str(repo))
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -82,7 +82,7 @@ def main():
             a = sync('small-files-baseline')['result']['target']
             for i in range(100):
                 (src / f'd{i // 1000:04}' / f'f{i:08}').write_bytes(f'changed {i}\n'.encode())
-            run('small-files-publish-B', 'publish', src, repo)
+            run('small-files-publish-B', 'store', 'publish', src, repo)
             sync('small-files-change-100')
             # Stream deterministic data, without allocating the whole large file.
             rng = random.Random(7)
@@ -91,7 +91,7 @@ def main():
             with big.open('wb') as f:
                 for _ in range(size // (1024 * 1024)):
                     f.write(rng.randbytes(1024 * 1024))
-            run('large-file-publish-A', 'publish', src, repo)
+            run('large-file-publish-A', 'store', 'publish', src, repo)
             before = sync('large-file-baseline')['result']['target']
             temporary = src / 'big-new'
             with big.open('rb') as old, temporary.open('wb') as new:
@@ -99,7 +99,7 @@ def main():
                 new.write(b'x' * 1024)
                 shutil.copyfileobj(old, new, 1024 * 1024)
             temporary.replace(big)
-            run('large-file-publish-B', 'publish', src, repo)
+            run('large-file-publish-B', 'store', 'publish', src, repo)
             latest = sync('large-file-insert-1KiB')['result']['target']
             # Export from a fresh directory: nothing of the baseline is installed there.
             run('importer-init', 'init', root / 'importer', '--url', url, '--allow-http')
@@ -109,14 +109,14 @@ def main():
             partitions.mkdir()
             for i in range(1000):
                 (partitions / f'{i:04}.parquet').write_bytes(rng.randbytes(1024))
-            run('partition-publish-A', 'publish', src, repo)
+            run('partition-publish-A', 'store', 'publish', src, repo)
             sync('partition-baseline')
             (partitions / '0000.parquet').write_bytes(rng.randbytes(1024))
-            run('partition-publish-B', 'publish', src, repo)
+            run('partition-publish-B', 'store', 'publish', src, repo)
             sync('partition-change-1-of-1000')
             for i in range(30):
                 (src / 'daily').write_text(str(i))
-                run(f'offline-publish-{i+1}', 'publish', src, repo)
+                run(f'offline-publish-{i+1}', 'store', 'publish', src, repo)
             sync('offline-skip-30')
             sync('rollback', a)
             if args.clients:

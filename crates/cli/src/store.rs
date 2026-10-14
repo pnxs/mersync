@@ -1,10 +1,48 @@
+use super::elapsed;
 use super::{
     Id, Object, OrInvalid, Output, Path, PathBuf, Result, Store, bytes, invalid, json, plural,
 };
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
+use mersync_core::Params;
+use mersync_store::Verify;
+use std::time::Instant;
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum VerifyExisting {
+    /// Read existing objects back and compare their bytes before reuse.
+    Full,
+    /// Reuse existing objects whose stored length matches, without reading them.
+    Fast,
+}
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Publish a quiesced source directory into a store.
+    Publish {
+        source: PathBuf,
+        store: PathBuf,
+        /// Create a named version with a UTC creation timestamp.
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = 16384)]
+        min_chunk: u64,
+        #[arg(long, default_value_t = 262144)]
+        max_chunk: u64,
+        #[arg(long, default_value_t = 16)]
+        mask_bits: u64,
+        /// Preserve modification times.
+        #[arg(long)]
+        timestamps: bool,
+        /// Keep separate directory nodes only down to this depth (the root is 0); a
+        /// directory at this depth lists its whole subtree, so deep trees need fewer
+        /// objects and lookups.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        max_depth: Option<u64>,
+        /// How objects already in the store are checked before reuse.
+        #[arg(long, value_enum, default_value = "full")]
+        verify_existing: VerifyExisting,
+    },
+
     /// Build selective HTTP lookup pages for an existing store.
     Reindex { store: PathBuf },
     /// List named refs and their creation dates.
@@ -68,7 +106,54 @@ pub fn gc(store: &Store, apply: bool, out: &Output) -> Result<()> {
 }
 
 pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
+    let started = Instant::now();
+    let here = |path: PathBuf| cwd.join(path);
+    if let Command::Publish {
+        source,
+        store,
+        name,
+        min_chunk,
+        max_chunk,
+        mask_bits,
+        timestamps,
+        max_depth,
+        verify_existing,
+    } = command
+    {
+        let (source, store_path) = (here(source), here(store));
+        let store = Store::new(&store_path)?.with_verify(match verify_existing {
+            VerifyExisting::Full => Verify::Full,
+            VerifyExisting::Fast => Verify::Fast,
+        });
+        let id = mersync_publisher::publish_named(
+            &source,
+            &store,
+            mersync_publisher::Options {
+                params: Params {
+                    version: 1,
+                    min: min_chunk,
+                    max: max_chunk,
+                    mask_bits,
+                },
+                timestamps,
+                max_depth: max_depth.map(|d| d as usize),
+            },
+            name.as_deref(),
+        )?;
+        return out.emit(
+            json!({"root": id, "seconds": started.elapsed().as_secs_f64()}),
+            || {
+                format!(
+                    "Published snapshot {id}\n  from  {}\n  into  {}\n  time  {}\n",
+                    source.display(),
+                    store_path.display(),
+                    elapsed(started)
+                )
+            },
+        );
+    }
     let path = match &command {
+        Command::Publish { .. } => unreachable!(),
         Command::Reindex { store }
         | Command::Refs { store }
         | Command::Tag { store, .. }
@@ -219,7 +304,7 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
                 else { format!("Would release snapshot {hash}; run again with --apply. Objects remain until garbage collection.\n") }
             })
         }
-        Command::Gc { .. } => unreachable!(),
+        Command::Gc { .. } | Command::Publish { .. } => unreachable!(),
     }
 }
 

@@ -43,14 +43,14 @@ fn publish_diff_inspect_gc_and_help_print_text() {
     let cwd = t.path();
     fs::create_dir(cwd.join("source")).unwrap();
     fs::write(cwd.join("source/file"), b"a").unwrap();
-    let published = mersync(cwd, &["publish", "source", "repo"]);
+    let published = mersync(cwd, &["store", "publish", "source", "repo"]);
     assert!(published.starts_with("Published snapshot "), "{published}");
-    let a = json(cwd, &["publish", "source", "repo"])["root"]
+    let a = json(cwd, &["store", "publish", "source", "repo"])["root"]
         .as_str()
         .unwrap()
         .to_owned();
     fs::write(cwd.join("source/file"), b"b").unwrap();
-    let b = json(cwd, &["publish", "source", "repo"])["root"]
+    let b = json(cwd, &["store", "publish", "source", "repo"])["root"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -92,7 +92,10 @@ fn publish_diff_inspect_gc_and_help_print_text() {
     // A store published with a depth limit lists deep paths in one directory.
     fs::create_dir_all(cwd.join("deep/x/y")).unwrap();
     fs::write(cwd.join("deep/x/y/z"), b"z").unwrap();
-    mersync(cwd, &["-q", "publish", "--max-depth", "1", "deep", "flat"]);
+    mersync(
+        cwd,
+        &["-q", "store", "publish", "--max-depth", "1", "deep", "flat"],
+    );
     let listing = mersync(cwd, &["tree", "--store", "flat", "--files"]);
     assert!(listing.contains("y/z  file "), "{listing}");
     assert!(listing.contains("in its whole subtree"), "{listing}");
@@ -101,12 +104,22 @@ fn publish_diff_inspect_gc_and_help_print_text() {
         deep.starts_with("x/y/z  file ") && deep.contains("chunk "),
         "{deep}"
     );
-    assert!(fails(cwd, &["publish", "--max-depth", "0", "deep", "flat"]).contains("0"));
+    assert!(
+        fails(
+            cwd,
+            &["store", "publish", "--max-depth", "0", "deep", "flat"]
+        )
+        .contains("0")
+    );
     assert_eq!(json(cwd, &["tree", "--store", "repo"])["kind"], "snapshot");
     let help = mersync(cwd, &["--help"]);
-    for command in ["clone", "sync", "export", "publish", "inspect"] {
+    for command in ["clone", "sync", "export", "store", "inspect"] {
         assert!(help.contains(command), "{help}");
     }
+    let help = mersync(cwd, &["store", "publish", "--help"]);
+    assert!(help.contains("mersync store publish"));
+    assert!(help.contains("--verify-existing") && help.contains("--name"));
+    assert!(fails(cwd, &["publish", "source", "repo"]).contains("unrecognized subcommand"));
 }
 
 #[test]
@@ -118,7 +131,7 @@ fn clone_preserves_hardlinks_without_linking_identical_independent_files() {
     fs::write(src.join("original"), vec![7; 1024 * 1024]).unwrap();
     fs::hard_link(src.join("original"), src.join("nested/alias")).unwrap();
     fs::copy(src.join("original"), src.join("independent")).unwrap();
-    let root = json(cwd, &["publish", "source", "repo"])["root"]
+    let root = json(cwd, &["store", "publish", "source", "repo"])["root"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -148,7 +161,10 @@ fn quiet_prints_nothing_and_debug_traces_store_reads() {
     let cwd = t.path();
     fs::create_dir(cwd.join("source")).unwrap();
     fs::write(cwd.join("source/file"), b"payload").unwrap();
-    assert_eq!(mersync(cwd, &["-q", "publish", "source", "repo"]), "");
+    assert_eq!(
+        mersync(cwd, &["-q", "store", "publish", "source", "repo"]),
+        ""
+    );
     let out = Command::new(env!("CARGO_BIN_EXE_mersync"))
         .current_dir(cwd)
         .args(["--debug", "clone", &file_url(&cwd.join("repo")), "data"])
@@ -192,7 +208,7 @@ fn clone_then_sync_update_rollback_and_export() {
     let mut big = mersync_testkit::pseudo_random(123, 2 * 1024 * 1024);
     fs::write(src.join("big"), &big).unwrap();
     let publish = || {
-        json(cwd, &["publish", "source", "repo with spaces"])["root"]
+        json(cwd, &["store", "publish", "source", "repo with spaces"])["root"]
             .as_str()
             .unwrap()
             .to_owned()
@@ -303,7 +319,7 @@ fn http_sync_discovers_the_directory_from_subdirectories() {
     fs::create_dir(&src).unwrap();
     fs::write(src.join("hello"), b"hello").unwrap();
     fs::create_dir(src.join("sub")).unwrap();
-    let root = json(cwd, &["publish", "source", "repo"])["root"]
+    let root = json(cwd, &["store", "publish", "source", "repo"])["root"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -405,12 +421,12 @@ fn manage_store_retention_and_cleanup() {
     assert!(!cwd.join("missing").exists());
     fs::create_dir(cwd.join("source")).unwrap();
     fs::write(cwd.join("source/file"), b"old content").unwrap();
-    let a = json(cwd, &["publish", "source", "repo"])["root"]
+    let a = json(cwd, &["store", "publish", "source", "repo"])["root"]
         .as_str()
         .unwrap()
         .to_owned();
     fs::write(cwd.join("source/file"), b"new content").unwrap();
-    let b = json(cwd, &["publish", "source", "repo"])["root"]
+    let b = json(cwd, &["store", "publish", "source", "repo"])["root"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -479,7 +495,10 @@ fn named_versions_dates_targets_and_gc() {
     let cwd = t.path();
     fs::create_dir(cwd.join("source")).unwrap();
     fs::write(cwd.join("source/file"), b"release one").unwrap();
-    let a = json(cwd, &["publish", "source", "repo", "--name", "v1.0"])["root"]
+    let a = json(
+        cwd,
+        &["store", "publish", "source", "repo", "--name", "v1.0"],
+    )["root"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -493,10 +512,13 @@ fn named_versions_dates_targets_and_gc() {
     fs::write(cwd.join("source/file"), b"release two").unwrap();
     // Duplicate or unsafe names fail before changing latest.
     for name in ["v1.0", "../escape", "latest", "indexes", "a/b", &a] {
-        fails(cwd, &["publish", "source", "repo", "--name", name]);
+        fails(cwd, &["store", "publish", "source", "repo", "--name", name]);
         assert_eq!(json(cwd, &["store", "status", "repo"])["latest"], a);
     }
-    let b = json(cwd, &["publish", "source", "repo", "--name", "v2.0"])["root"]
+    let b = json(
+        cwd,
+        &["store", "publish", "source", "repo", "--name", "v2.0"],
+    )["root"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -559,6 +581,7 @@ fn verbose_diff_reports_chunk_reuse_without_reading_payloads() {
     fs::write(src.join("metadata"), b"AAAABBBB").unwrap();
     fs::write(src.join("deleted"), b"CCCCDDDD").unwrap();
     let publish = [
+        "store",
         "publish",
         "source",
         "repo",
@@ -649,12 +672,12 @@ fn store_tag_accepts_a_positional_version() {
     let cwd = t.path();
     fs::create_dir(cwd.join("source")).unwrap();
     fs::write(cwd.join("source/file"), b"first").unwrap();
-    let old = json(cwd, &["publish", "source", "repo"])["root"]
+    let old = json(cwd, &["store", "publish", "source", "repo"])["root"]
         .as_str()
         .unwrap()
         .to_owned();
     fs::write(cwd.join("source/file"), b"second").unwrap();
-    let latest = json(cwd, &["publish", "source", "repo"])["root"]
+    let latest = json(cwd, &["store", "publish", "source", "repo"])["root"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -700,6 +723,7 @@ fn verbose_diff_weights_transfer_by_chunk_lengths() {
     fs::create_dir(cwd.join("source")).unwrap();
     fs::write(cwd.join("source/file"), b"AAAA").unwrap();
     let publish = [
+        "store",
         "publish",
         "source",
         "repo",
@@ -734,7 +758,8 @@ fn reindex_upgrades_existing_store_without_changing_versions() {
     let cwd = t.path();
     fs::create_dir(cwd.join("source")).unwrap();
     fs::write(cwd.join("source/file"), b"hello").unwrap();
-    let snapshot = json(cwd, &["publish", "source", "repo", "--name", "v1"])["root"].clone();
+    let snapshot =
+        json(cwd, &["store", "publish", "source", "repo", "--name", "v1"])["root"].clone();
     let refs = json(cwd, &["store", "refs", "repo"]);
     fs::remove_file(cwd.join("repo/v2/refs/lookup")).unwrap();
     let root = json(cwd, &["store", "reindex", "repo"])["lookup"]

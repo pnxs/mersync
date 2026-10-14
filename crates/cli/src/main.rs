@@ -1,9 +1,9 @@
 mod store;
 
 use bytesize::ByteSize;
-use clap::{Parser, Subcommand, ValueEnum};
-use mersync_core::{Id, Kind, Object, OrInvalid, Params, Result, invalid};
-use mersync_store::{Store, Verify, ensure_dir, lock};
+use clap::{Parser, Subcommand};
+use mersync_core::{Id, Kind, Object, OrInvalid, Result, invalid};
+use mersync_store::{Store, ensure_dir, lock};
 use mersync_sync::{Config, STATE_DIR, tree::Operation};
 use mersync_transport::{Metrics, Source, UrlSource, check_url};
 use serde_json::json;
@@ -44,14 +44,6 @@ struct Cli {
     dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum VerifyExisting {
-    /// Read existing objects back and compare their bytes before reuse.
-    Full,
-    /// Reuse existing objects whose stored length matches, without reading them.
-    Fast,
 }
 
 #[derive(Subcommand)]
@@ -106,31 +98,6 @@ enum Command {
     Status,
     /// Check installed files and metadata against the installed snapshot.
     Verify,
-    /// Publish a quiesced source directory into a store.
-    Publish {
-        source: PathBuf,
-        store: PathBuf,
-        /// Create a named version with a UTC creation timestamp.
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long, default_value_t = 16384)]
-        min_chunk: u64,
-        #[arg(long, default_value_t = 262144)]
-        max_chunk: u64,
-        #[arg(long, default_value_t = 16)]
-        mask_bits: u64,
-        /// Preserve modification times.
-        #[arg(long)]
-        timestamps: bool,
-        /// Keep separate directory nodes only down to this depth (the root is 0); a
-        /// directory at this depth lists its whole subtree, so deep trees need fewer
-        /// objects and lookups.
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
-        max_depth: Option<u64>,
-        /// How objects already in the store are checked before reuse.
-        #[arg(long, value_enum, default_value = "full")]
-        verify_existing: VerifyExisting,
-    },
     /// List the changes between two snapshots of a store without reading content.
     Diff {
         store: PathBuf,
@@ -1020,49 +987,6 @@ fn run(cli: Cli) -> Result<()> {
             out.emit(json!({"root": root, "clean": true}), || {
                 format!("{} matches snapshot {root}\n", dir.output.display())
             })
-        }
-        Command::Publish {
-            source,
-            store,
-            name,
-            min_chunk,
-            max_chunk,
-            mask_bits,
-            timestamps,
-            max_depth,
-            verify_existing,
-        } => {
-            let (source, store_path) = (here(source), here(store));
-            let store = Store::new(&store_path)?.with_verify(match verify_existing {
-                VerifyExisting::Full => Verify::Full,
-                VerifyExisting::Fast => Verify::Fast,
-            });
-            let id = mersync_publisher::publish_named(
-                &source,
-                &store,
-                mersync_publisher::Options {
-                    params: Params {
-                        version: 1,
-                        min: min_chunk,
-                        max: max_chunk,
-                        mask_bits,
-                    },
-                    timestamps,
-                    max_depth: max_depth.map(|d| d as usize),
-                },
-                name.as_deref(),
-            )?;
-            out.emit(
-                json!({"root": id, "seconds": started.elapsed().as_secs_f64()}),
-                || {
-                    format!(
-                        "Published snapshot {id}\n  from  {}\n  into  {}\n  time  {}\n",
-                        source.display(),
-                        store_path.display(),
-                        elapsed(started)
-                    )
-                },
-            )
         }
         Command::Diff {
             store,

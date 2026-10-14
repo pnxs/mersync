@@ -23,7 +23,7 @@ Commands print readable text. Options for every command:
 ## Publish and serve
 
 ```console
-$ mersync publish ./dataset ./repo
+$ mersync store publish ./dataset ./repo
 Published snapshot 94e7162f467b3eba6cd13726c7b0b84ab18caf2ec6bcf68f7bd777d1bb127d17
   from  /home/me/dataset
   into  /home/me/repo
@@ -32,7 +32,7 @@ Published snapshot 94e7162f467b3eba6cd13726c7b0b84ab18caf2ec6bcf68f7bd777d1bb127
 
 The printed hash is the snapshot root. Files must stay unchanged during scanning; use a filesystem snapshot or quiesce writers. Source and store must not overlap. Symlinks, special files and non-UTF-8 names are rejected. Executable bits and empty directories are preserved; add `--timestamps` to preserve mtime. `--max-depth N` keeps separate directory nodes only down to depth N (the root is 0): a directory at that depth lists its whole subtree, so trees with many small directories need fewer objects and lookups per change. Directory listings and chunk lists use content-defined page boundaries, so adding or removing a file, or inserting bytes into a file, only rewrites nearby pages. Chunk parameters can be set with `--min-chunk`, `--max-chunk`, and `--mask-bits`.
 
-The store keeps objects in immutable packs that clients fetch with HTTP Range requests, so clients fetch selected ranges instead of whole packs. Before reusing an object that already exists in the store, `publish` reads it back and compares it (`--verify-existing full`, the default). `--verify-existing fast` only compares the stored length. It is faster for republishing but cannot detect same-length corruption in the store.
+The store keeps objects in immutable packs that clients fetch with HTTP Range requests, so clients fetch selected ranges instead of whole packs. Before reusing an object that already exists in the store, `store publish` reads it back and compares it (`--verify-existing full`, the default). `--verify-existing fast` only compares the stored length. It is faster for republishing but cannot detect same-length corruption in the store.
 
 Source hardlinks are preserved automatically, including links across directories. Publication identifies files sharing a device/inode within the source tree and records the lexicographically smallest root-relative member path as their group anchor. Inode numbers are not stored in the snapshot. Identical independent files remain independent, and links to paths outside the source tree are not recreated.
 
@@ -98,7 +98,7 @@ The latest snapshot is resolved and pinned once per sync. Network sources requir
 For local tests, `file://` URLs read a published store directly without an HTTP server:
 
 ```sh
-mersync publish ./dataset ./repo
+mersync store publish ./dataset ./repo
 mersync clone "file://$(pwd)/repo" ./installed
 mersync -C ./installed verify
 ```
@@ -147,7 +147,7 @@ These commands manage an existing local publication directory and support `--jso
 ### Named versions
 
 ```console
-$ mersync publish ./source ./repo --name v1.2.0
+$ mersync store publish ./source ./repo --name v1.2.0
 $ mersync store tag ./repo stable v1.2.0
 $ mersync store refs ./repo
 $ mersync clone https://example.com/data ./copy --target v1.2.0

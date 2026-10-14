@@ -21,7 +21,7 @@ Rust workspace:
 - `crates/publisher`: snapshot generation and publishing.
 - `crates/transport`: HTTP client for retrieving refs and immutable objects from a static HTTP server.
 - `crates/sync`: planning, download, resume, materialization, activation, cleanup.
-- `crates/cli`: `mersync` CLI (publish, sync, status, verify, gc, diff).
+- `crates/cli`: `mersync` CLI (store publish, sync, status, verify, gc, diff).
 
 Use stable Rust; minimize dependencies. Prefer `blake3`, `serde`, `ciborium` or another CBOR implementation with explicit canonical serialization checks, `tokio`, `reqwest`, `clap`, `thiserror`, `tracing`. Do not assume a library's default CBOR serialization is canonical.
 
@@ -154,7 +154,7 @@ Application-level DB commit and snapshot checkpoint MUST be coordinated in one t
 
 Examples:
 ```
-mersync publish ./dataset ./repo
+mersync store publish ./dataset ./repo
 mersync clone https://example.invalid /srv/dataset
 cd /srv/dataset
 mersync sync
