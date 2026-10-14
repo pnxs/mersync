@@ -886,3 +886,128 @@ fn store_init_and_config_persist_defaults_and_publish_overrides() {
     .unwrap();
     assert!(fails(cwd, &["store", "status", "repo"]).contains("unsupported store config version"));
 }
+
+#[test]
+fn authentication_settings_store_references_and_can_be_replaced_or_cleared() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    fs::write(cwd.join("password"), "private-password\n").unwrap();
+    mersync(
+        cwd,
+        &[
+            "init",
+            "copy",
+            "--url",
+            "https://example.invalid/store",
+            "--http-user",
+            "reader",
+            "--http-password-file",
+            "password",
+        ],
+    );
+    let path = cwd.join("copy/.mersync/config.json");
+    let bytes = fs::read_to_string(&path).unwrap();
+    assert!(!bytes.contains("private-password"));
+    let config: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+    assert_eq!(config["auth"]["username"], "reader");
+    assert_eq!(
+        config["auth"]["password_file"],
+        cwd.join("password").to_str().unwrap()
+    );
+    fs::write(cwd.join("token"), "private-token\n").unwrap();
+    mersync(cwd, &["init", "copy", "--http-bearer-token-file", "token"]);
+    let bytes = fs::read_to_string(&path).unwrap();
+    assert!(!bytes.contains("private-token"));
+    let config: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+    assert!(config["auth"]["username"].is_null());
+    assert_eq!(
+        config["auth"]["bearer_token_file"],
+        cwd.join("token").to_str().unwrap()
+    );
+    fails(cwd, &["init", "copy", "--http-user", "reader"]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+    mersync(cwd, &["init", "copy", "--clear-auth"]);
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(config.get("auth").is_none());
+    mersync(cwd, &["init", "copy", "--http-bearer-token-file", "token"]);
+    mersync(
+        cwd,
+        &["init", "copy", "--url", "https://different.invalid/store"],
+    );
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(
+        config.get("auth").is_none(),
+        "changing stores must not forward old credentials"
+    );
+}
+
+#[test]
+fn environment_credentials_are_loaded_on_access_and_redacted_from_trace() {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request = String::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            request.push_str(&line);
+        }
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer rotated-private-token")
+        );
+        write!(
+            stream,
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+    });
+    let t = tempfile::tempdir().unwrap();
+    let init = Command::new(env!("CARGO_BIN_EXE_mersync"))
+        .current_dir(t.path())
+        .env("MERSYNC_TEST_AUTH_TOKEN", "initial-private-token")
+        .args([
+            "init",
+            "copy",
+            "--url",
+            &url,
+            "--allow-http",
+            "--http-bearer-token-env",
+            "MERSYNC_TEST_AUTH_TOKEN",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let config = fs::read_to_string(t.path().join("copy/.mersync/config.json")).unwrap();
+    assert!(config.contains("MERSYNC_TEST_AUTH_TOKEN"));
+    assert!(!config.contains("initial-private-token"));
+    let sync = Command::new(env!("CARGO_BIN_EXE_mersync"))
+        .current_dir(t.path().join("copy"))
+        .env("MERSYNC_TEST_AUTH_TOKEN", "rotated-private-token")
+        .args(["--debug=trace", "sync"])
+        .output()
+        .unwrap();
+    assert!(!sync.status.success());
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&sync.stdout),
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    assert!(log.contains("401"), "{log}");
+    assert!(!log.contains("rotated-private-token"));
+    assert!(!log.contains("initial-private-token"));
+    worker.join().unwrap();
+}

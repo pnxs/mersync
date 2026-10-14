@@ -132,6 +132,8 @@ Support `export --from HASH [--target HASH_OR_LATEST] PACKAGE`. It produces a ch
 
 Application-level DB commit and snapshot checkpoint MUST be coordinated in one transaction if stored in the same database; do not claim filesystem rename and DB commit are a single ACID transaction. The database import itself belongs to the caller.
 
+HTTP authentication supports Basic (username plus password file/environment reference), bearer tokens (file/environment reference), and mutual TLS (PEM client certificate chain plus unencrypted private key). HTTP authentication and mTLS may be combined. Custom CA bundles supplement default roots; certificate and hostname verification remain enabled. Client configuration stores references only, resolves relative file paths at setup, and reloads credentials for each command. Authentication options are HTTPS-capable; TLS-specific options require HTTPS. Authenticated redirects must not cross origins. Changing a store URL clears previous credentials unless replacements are provided.
+
 ## 10. Resume and failure recovery
 
 - In-progress downloads use temporary files and a journal of verified completed objects. On restart, verify temp files or discard them; never trust partial chunks.

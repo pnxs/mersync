@@ -73,6 +73,30 @@ Publication rewrites only affected lookup paths. GC rebuilds locations and remov
 
 Cold HTTP clones load the compact `.idx` files once instead of walking thousands of `.lix` pages. During reconstruction they read aligned 8 MiB pack blocks shared across files, with a 64 MiB memory cache and an anonymous temporary disk buffer. The buffer prevents repeat downloads when filesystem and pack order differ; it is discarded on completion, error, or process exit. Allow temporary disk space up to the pack bytes fetched, in addition to the staged output. Metadata discovered inside blocks is verified and retained. Cold clones can fetch unused bytes in a needed block and load indexes for retained versions; incremental syncs and exports keep selective lookups and narrow ranges. Local `file://` sources use exact reads without the disk buffer. Existing stores need no republishing for this optimization.
 
+## HTTP authentication and mutual TLS
+
+Set authentication when cloning or with `mersync init` on an existing client directory:
+
+```console
+$ mersync clone https://example.com/data ./copy --http-user reader --http-password-file /secure/store-password
+$ mersync clone https://example.com/data ./copy --http-bearer-token-env STORE_TOKEN
+$ mersync clone https://example.com/data ./copy --tls-client-cert /secure/client.pem --tls-client-key /secure/client-key.pem --tls-ca-cert /secure/ca.pem
+$ mersync -C ./copy sync
+```
+
+For Basic authentication, use `--http-user` with either `--http-password-file` or `--http-password-env`. For bearer authentication, use either `--http-bearer-token-file` or `--http-bearer-token-env`. Environment options take a variable name; that variable must be set when the client runs. Secret files contain UTF-8 text; a terminal LF or CRLF is ignored. Basic and bearer authentication are mutually exclusive, and either can be combined with mTLS.
+
+mTLS uses a PEM client certificate chain and an unencrypted PEM private key. `--tls-ca-cert` adds a PEM CA bundle to the standard server trust roots; hostname and certificate verification remain enabled. TLS options require HTTPS, and the server must be configured to accept the client's certificate.
+
+Configuration saves only the username, environment variable names, and absolute file paths in `.mersync/config.json`. Secret values and private keys are not copied there. Credentials are loaded when the client opens a connection source, so subsequent commands pick up rotated files or environment values. All remote operations, including sync, export, verify, and tree inspection, use these settings. Authenticated redirects must remain on the same origin.
+
+```console
+$ mersync -C ./copy init --http-bearer-token-file /secure/new-token
+$ mersync -C ./copy init --clear-auth
+```
+
+Supplying authentication options replaces the saved authentication settings. Changing the store URL clears the old settings unless new ones are supplied. `--clear-auth` removes both HTTP credentials and custom TLS settings. A local `file://` source does not accept HTTP/TLS options.
+
 ## Complete snapshots
 
 ```console

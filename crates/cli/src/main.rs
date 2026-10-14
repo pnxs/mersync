@@ -1,3 +1,4 @@
+mod auth;
 mod store;
 
 use bytesize::ByteSize;
@@ -5,7 +6,7 @@ use clap::{Parser, Subcommand};
 use mersync_core::{Id, Kind, Object, OrInvalid, Result, invalid};
 use mersync_store::{Store, ensure_dir, lock};
 use mersync_sync::{Config, STATE_DIR, tree::Operation};
-use mersync_transport::{Metrics, Source, UrlSource, check_url};
+use mersync_transport::{AuthConfig, Metrics, Source, UrlSource, check_url, check_url_with_auth};
 use serde_json::json;
 use std::{
     io::{self, IsTerminal, Write},
@@ -65,6 +66,8 @@ enum Command {
         /// Permit a plain http:// URL.
         #[arg(long)]
         allow_http: bool,
+        #[command(flatten)]
+        auth: auth::AuthOptions,
     },
     /// Prepare a directory without syncing, or change the store it follows.
     Init {
@@ -76,6 +79,8 @@ enum Command {
         /// Permit a plain http:// URL.
         #[arg(long)]
         allow_http: bool,
+        #[command(flatten)]
+        auth: auth::AuthOptions,
     },
     /// Bring the current mersync directory up to date with its store.
     Sync {
@@ -183,7 +188,12 @@ impl Workdir {
     }
 
     /// Create (or reuse) `.mersync` in `dir`, updating the store if one is given.
-    fn init(dir: &Path, url: Option<String>, allow_http: bool) -> Result<Self> {
+    fn init(
+        dir: &Path,
+        url: Option<String>,
+        allow_http: bool,
+        auth: Option<AuthConfig>,
+    ) -> Result<Self> {
         ensure_dir(dir)?;
         let output = dir.canonicalize()?;
         let state = output.join(STATE_DIR);
@@ -191,11 +201,21 @@ impl Workdir {
         let mut config = Config::bind(&state, &output)?;
 
         if let Some(url) = url {
-            check_url(&url, allow_http)?;
+            if config.url.as_ref() != Some(&url) {
+                config.auth = AuthConfig::default();
+            }
             config.url = Some(url);
             config.allow_http = allow_http;
-            config.save(&state)?;
         }
+        if let Some(auth) = auth {
+            config.auth = auth;
+        }
+        if let Some(url) = &config.url {
+            check_url_with_auth(url, config.allow_http, &config.auth)?;
+        } else if !config.auth.is_empty() {
+            return Err(invalid("configure a store URL before authentication"));
+        }
+        config.save(&state)?;
 
         Store::metadata(&state)?;
         Ok(Self {
@@ -210,7 +230,12 @@ impl Workdir {
         let url = self.config.url.as_deref().ok_or_else(|| {
             invalid("no store configured; run `mersync init --url URL` in this directory")
         })?;
-        UrlSource::new(url, Store::metadata(&self.state)?, self.config.allow_http)
+        UrlSource::with_auth(
+            url,
+            Store::metadata(&self.state)?,
+            self.config.allow_http,
+            &self.config.auth,
+        )
     }
 }
 
@@ -874,6 +899,7 @@ fn run(cli: Cli) -> Result<()> {
             directory,
             target,
             allow_http,
+            auth,
         } => {
             let path = here(directory.unwrap_or_default());
             if let Some(Config { url: Some(old), .. }) = Config::load(&path.join(STATE_DIR))? {
@@ -884,15 +910,16 @@ fn run(cli: Cli) -> Result<()> {
             }
             // Reject a malformed URL before creating anything.
             check_url(&url, allow_http)?;
-            let dir = Workdir::init(&path, Some(url), allow_http)?;
+            let dir = Workdir::init(&path, Some(url), allow_http, auth.resolve(&cwd)?)?;
             sync(&out, &dir, &target, started)
         }
         Command::Init {
             directory,
             url,
             allow_http,
+            auth,
         } => {
-            let dir = Workdir::init(&here(directory), url, allow_http)?;
+            let dir = Workdir::init(&here(directory), url, allow_http, auth.resolve(&cwd)?)?;
             out.emit(
                 json!({"output": dir.output, "url": dir.config.url}),
                 || match &dir.config.url {

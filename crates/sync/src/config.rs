@@ -16,6 +16,12 @@ pub struct Config {
     /// Permit a plain `http://` source URL.
     #[serde(default)]
     pub allow_http: bool,
+    /// References to HTTP secrets and TLS certificate/key files.
+    #[serde(
+        default,
+        skip_serializing_if = "mersync_transport::AuthConfig::is_empty"
+    )]
+    pub auth: mersync_transport::AuthConfig,
 }
 impl Config {
     /// Load the state configuration, returning `None` when its file is absent.
@@ -55,6 +61,7 @@ impl Config {
                     output: relative(&state_abs, &output_abs),
                     url: None,
                     allow_http: false,
+                    auth: Default::default(),
                 };
                 config.save(state)?;
                 Ok(config)

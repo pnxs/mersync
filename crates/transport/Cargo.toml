@@ -15,3 +15,4 @@ tempfile.workspace = true
 
 [dev-dependencies]
 mersync-testkit.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

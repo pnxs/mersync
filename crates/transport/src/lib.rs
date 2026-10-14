@@ -1,3 +1,6 @@
+mod auth;
+pub use auth::AuthConfig;
+
 use mersync_core::{Id, MAX_CHUNK, MAX_METADATA, Object, OrInvalid, Result, data_id, invalid};
 use mersync_store::{
     INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, Root, Store, bounded_read,
@@ -118,6 +121,7 @@ enum Backend {
     Http {
         base: reqwest::Url,
         client: reqwest::blocking::Client,
+        credentials: Option<auth::Credentials>,
     },
     File {
         root: std::path::PathBuf,
@@ -125,7 +129,8 @@ enum Backend {
 }
 
 impl Backend {
-    fn open(url: &str, allow_http: bool) -> Result<Self> {
+    fn open(url: &str, allow_http: bool, auth: &AuthConfig) -> Result<Self> {
+        auth.validate()?;
         let mut base = reqwest::Url::parse(url).or_invalid()?;
         if base.query().is_some()
             || base.fragment().is_some()
@@ -137,6 +142,11 @@ impl Backend {
             ));
         }
         if base.scheme() == "file" {
+            if !auth.is_empty() {
+                return Err(invalid(
+                    "HTTP/TLS authentication options cannot be used with file URLs",
+                ));
+            }
             let root = base
                 .to_file_path()
                 .map_err(|_| invalid("file URL must specify a local absolute directory path"))?;
@@ -157,26 +167,45 @@ impl Backend {
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
+        if base.scheme() != "https" && (auth.client_cert.is_some() || auth.ca_cert.is_some()) {
+            return Err(invalid("TLS certificate options require an HTTPS URL"));
+        }
+        let origin = base.origin();
+        let authenticated = auth.authenticated();
         let policy = reqwest::redirect::Policy::custom(move |attempt| {
+            if authenticated && attempt.url().origin() != origin {
+                return attempt.error("authenticated redirects must stay on the same origin");
+            }
             if attempt.previous().len() >= 5 || (!allow_http && attempt.url().scheme() != "https") {
                 attempt.error("unsafe/excessive redirect")
             } else {
                 attempt.follow()
             }
         });
-        let client = reqwest::blocking::Client::builder()
+        let builder = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
-            .redirect(policy)
+            .redirect(policy);
+        let (builder, credentials) = auth.configure(builder)?;
+        let client = builder
             .build()
-            .or_invalid()?;
-        Ok(Self::Http { base, client })
+            .map_err(|_| invalid("could not configure HTTP/TLS client"))?;
+        Ok(Self::Http {
+            base,
+            client,
+            credentials,
+        })
     }
 }
 
 /// Check that `url` is an acceptable source URL without contacting it.
 pub fn check_url(url: &str, allow_http: bool) -> Result<()> {
-    Backend::open(url, allow_http).map(drop)
+    check_url_with_auth(url, allow_http, &AuthConfig::default())
+}
+
+/// Validate URL, credential references and TLS material without contacting the server.
+pub fn check_url_with_auth(url: &str, allow_http: bool, auth: &AuthConfig) -> Result<()> {
+    Backend::open(url, allow_http, auth).map(drop)
 }
 
 /// Chunks this close together in one pack are fetched with a single range request.
@@ -262,6 +291,10 @@ impl UrlSource {
     }
 
     pub fn new(url: &str, cache: Store, allow_http: bool) -> Result<Self> {
+        Self::with_auth(url, cache, allow_http, &AuthConfig::default())
+    }
+
+    pub fn with_auth(url: &str, cache: Store, allow_http: bool, auth: &AuthConfig) -> Result<Self> {
         Ok(Self {
             bulk: false,
             read_ahead: false,
@@ -269,7 +302,7 @@ impl UrlSource {
             windows: VecDeque::new(),
             window_bytes: 0,
             spool: BulkSpool::default(),
-            backend: Backend::open(url, allow_http)?,
+            backend: Backend::open(url, allow_http, auth)?,
             refreshes: 0,
             stash: Stash::default(),
             lookup_root: None,
@@ -332,7 +365,12 @@ impl UrlSource {
             );
             return Ok(Some(b));
         }
-        let Backend::Http { base, client } = &self.backend else {
+        let Backend::Http {
+            base,
+            client,
+            credentials,
+        } = &self.backend
+        else {
             unreachable!()
         };
         let url = base.join(path).or_invalid()?;
@@ -344,6 +382,9 @@ impl UrlSource {
             let mut request = client
                 .get(url.clone())
                 .header(reqwest::header::CACHE_CONTROL, "no-cache");
+            if let Some(credentials) = credentials {
+                request = credentials.apply(request);
+            }
             if let Some((offset, length)) = range {
                 if length == 0 {
                     return Ok(Some(vec![]));

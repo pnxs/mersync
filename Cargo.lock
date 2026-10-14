@@ -832,6 +832,7 @@ dependencies = [
  "mersync-store",
  "mersync-testkit",
  "reqwest",
+ "rustls",
  "serde",
  "tempfile",
  "tracing",
