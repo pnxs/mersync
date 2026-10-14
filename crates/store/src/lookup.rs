@@ -2,13 +2,13 @@
 use crate::{INDEX_LIST, Id, Location, Result, Store, atomic_write, bounded_read, invalid};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const LOOKUP_REF: &str = "v2/refs/lookup";
+pub const LOOKUP_REF: &str = "v1/refs/lookup";
 const LEAF_ENTRIES: usize = 256;
 const RECORD: usize = 76;
 pub const MAX_LOOKUP_BYTES: usize = 1 + LEAF_ENTRIES * RECORD;
 
 pub fn lookup_url(id: Id) -> String {
-    format!("v2/lookup/{id}.lix")
+    format!("v1/lookup/{:02x}/{id}.lix", id.0[0])
 }
 pub fn lookup_id(bytes: &[u8]) -> Id {
     mersync_core::hash("pack-lookup", bytes)
@@ -111,6 +111,7 @@ impl Store {
             id,
         )
     }
+
     fn write_lookup(&self, node: LookupNode) -> Result<Id> {
         let bytes = node.encode();
         let id = lookup_id(&bytes);
@@ -190,7 +191,7 @@ impl Store {
         self.commit_lookup(root)?;
         Ok(root)
     }
-    /// Recover after an interrupted publication or upgrade a legacy store.
+    /// Recover after an interrupted publication.
     pub(super) fn ensure_lookup(&self) -> Result<Id> {
         let list = bounded_read(&self.root.join(INDEX_LIST), crate::MAX_INDEX_LIST_BYTES)?;
         let generation = mersync_core::hash("lookup-generation", &list);
@@ -224,9 +225,26 @@ impl Store {
                 pending.extend(children.into_iter().flatten().map(|id| (id, depth + 1)));
             }
         }
-        let dir = self.root.join("v2/lookup");
+        let dir = self.root.join("v1/lookup");
+        let mut paths = Vec::new();
+        let mut shards = Vec::new();
         for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let shard = name.to_str().is_some_and(|s| {
+                s.len() == 2
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+            if shard && entry.file_type()?.is_dir() {
+                for child in std::fs::read_dir(&path)? {
+                    paths.push(child?.path());
+                }
+                shards.push(path);
+            }
+        }
+        for path in paths {
             let keep = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -234,6 +252,12 @@ impl Store {
                 .is_some_and(|id| live.contains(&id));
             if !keep {
                 crate::remove_if_present(&path)?;
+            }
+        }
+        for shard in shards {
+            crate::sync_dir(&shard)?;
+            if std::fs::read_dir(&shard)?.next().is_none() {
+                std::fs::remove_dir(&shard)?;
             }
         }
         crate::sync_dir(&dir)
@@ -256,6 +280,20 @@ mod tests {
         }
         panic!("lookup too deep")
     }
+    #[test]
+    fn gc_prunes_sharded_pages_and_empty_directories() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::new(t.path()).unwrap();
+        let root = store.write_lookup(LookupNode::Leaf(vec![])).unwrap();
+        let dead = Id([0; 32]);
+        let path = t.path().join(lookup_url(dead));
+        atomic_write(&path, b"obsolete").unwrap();
+        store.prune_lookup(root).unwrap();
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+        assert!(t.path().join(lookup_url(root)).is_file());
+    }
+
     #[test]
     fn bounded_pages_split_and_copy_only_changed_paths() {
         let t = tempfile::tempdir().unwrap();
@@ -288,8 +326,10 @@ mod tests {
             panic!()
         };
         assert_eq!(a.iter().zip(b.iter()).filter(|(a, b)| a != b).count(), 1);
-        for entry in std::fs::read_dir(t.path().join("v2/lookup")).unwrap() {
-            assert!(entry.unwrap().metadata().unwrap().len() <= MAX_LOOKUP_BYTES as u64);
+        for entry in std::fs::read_dir(t.path().join("v1/lookup")).unwrap() {
+            for page in std::fs::read_dir(entry.unwrap().path()).unwrap() {
+                assert!(page.unwrap().metadata().unwrap().len() <= MAX_LOOKUP_BYTES as u64);
+            }
         }
         store.prune_lookup(next).unwrap();
         assert!(!t.path().join(lookup_url(root)).exists());
@@ -308,7 +348,7 @@ mod tests {
         let a = store.put_data(b"first").unwrap();
         let old = std::fs::read(t.path().join(LOOKUP_REF)).unwrap();
         let b = store.put_data(b"second").unwrap();
-        // Simulate interruption after the legacy index list became durable but
+        // Simulate interruption after the pack index list became durable but
         // before the new lookup pointer was committed.
         atomic_write(&t.path().join(LOOKUP_REF), &old).unwrap();
         let c = store.put_data(b"third").unwrap();

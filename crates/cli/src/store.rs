@@ -135,9 +135,6 @@ pub enum Command {
         name: String,
         /// Snapshot hash, existing name, or latest [default: latest].
         version: Option<String>,
-        /// Alternative to the positional version argument.
-        #[arg(long, value_name = "HASH_OR_NAME", conflicts_with = "version")]
-        target: Option<String>,
     },
     /// Delete a named ref (preview unless --apply); hash retention is independent.
     Untag {
@@ -226,17 +223,13 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
     if let Command::Init { store, options } = command {
         let path = here(store);
         let config = options.apply(StoreConfig::default())?;
+        let _guard = mersync_store::lock(&path.join("private"))?;
         if path.join(INDEX_LIST).exists() || path.join(STORE_CONFIG).exists() {
             return Err(invalid(
                 "store already exists; use `mersync store config` to change its defaults",
             ));
         }
         let mut store = Store::new(&path)?;
-        let _guard = store.writer_lock()?;
-        if path.join(STORE_CONFIG).exists() || store.has_latest() || !store.index_list()?.is_empty()
-        {
-            return Err(invalid("store was initialized or published concurrently"));
-        }
         store.save_config(config)?;
         return config_output(out, &store);
     }
@@ -290,14 +283,9 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
                 .map(|r| format!("{}  {}  {}\n", r.name, r.snapshot, r.created_at))
                 .collect()
         }),
-        Command::Tag {
-            name,
-            version,
-            target,
-            ..
-        } => {
+        Command::Tag { name, version, .. } => {
             store.check_new_ref(&name)?;
-            let target = version.or(target).unwrap_or_else(|| "latest".into());
+            let target = version.unwrap_or_else(|| "latest".into());
             let id = if target == "latest" {
                 store.latest()?
             } else if let Ok(id) = target.parse::<Id>() {

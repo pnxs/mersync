@@ -82,10 +82,10 @@ pub fn data_id(bytes: &[u8]) -> Id {
 pub fn file_hasher() -> blake3::Hasher {
     blake3::Hasher::new()
 }
-/// Incremental hasher naming a v2 pack file by its complete contents.
+/// Incremental hasher naming a v1 pack file by its complete contents.
 pub fn pack_hasher() -> blake3::Hasher {
     let mut h = blake3::Hasher::new();
-    h.update(b"mersync\0pack\0v2\0");
+    h.update(b"mersync\0pack\0v1\0");
     h
 }
 /// Average number of entries per page (directory pages and chunk lists): a page ends

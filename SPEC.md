@@ -60,22 +60,22 @@ Process files as streams; never load entire files into RAM. Content chunks are i
 
 Layout (objects in packs):
 ```
-v2/refs/latest           # atomic published pointer: lowercase root hash + newline
-v2/refs/indexes          # live index IDs, one lowercase hash + newline each, sorted
-v2/refs/lookup           # index-list generation hash + LF, radix root hash + LF
-v2/lookup/<hash>.lix     # bounded immutable hash-routed lookup page
-v2/refs/names/<name>     # named ref JSON: name, snapshot hash, created_at (UTC RFC 3339)
-v2/packs/<pack>.pack     # concatenated object bytes; <pack> = BLAKE3("mersync\0pack\0v2\0" || bytes)
-v2/packs/<index>.idx     # object locations; <index> = object-style hash with tag "pack-index"
+v1/refs/latest           # atomic published pointer: lowercase root hash + newline
+v1/refs/indexes          # live index IDs, one lowercase hash + newline each, sorted
+v1/refs/lookup           # index-list generation hash + LF, radix root hash + LF
+v1/lookup/<prefix>/<hash>.lix     # bounded immutable hash-routed lookup page
+v1/refs/names/<name>     # named ref JSON: name, snapshot hash, created_at (UTC RFC 3339)
+v1/packs/<pack>.pack     # concatenated object bytes; <pack> = BLAKE3("mersync\0pack\0v1\0" || bytes)
+v1/packs/<index>.idx     # object locations; <index> = object-style hash with tag "pack-index"
 ```
 
-- Publisher defaults may be stored in `private/config.json` (version 1), loaded on every local store open. Missing configuration uses existing defaults; invalid configuration must fail rather than silently use defaults. Chunking must satisfy the snapshot parameter bounds. The configured maximum pack size must be between 8 MiB and the 1 GiB protocol maximum, and applies to new packs and GC rewrites. Configuration changes are atomic and writer-locked. Public clients do not need this file.
-- Index: `"MSYNCIX2" | pack count u32 | (pack ID, pack length u64)* | entry count u64 | (object ID, pack ordinal u32, offset u64, length u32)*`, big-endian, with packs and entries strictly sorted by ID. Reject a wrong name, a malformed table, a zero or oversized length, or a range outside the pack. At most 1,048,576 entries per index and per pack, and at most 1 GiB per pack.
-- Publication order: fsync the pack and rename it to its content name; write and fsync the index; fsync `v2/packs`; atomically replace `v2/refs/indexes`; then write the retained root and `latest`. Indexes below 65,536 entries are merged in tiers: when eight share a tier (`floor(log8(entries))`), they are replaced by one index. Pack bytes are never copied for this. Merged indexes are deleted after the new list is durable.
+- Publisher defaults are stored in `private/config.json` (version 1), loaded on every local store open. Creation persists defaults; missing or invalid configuration in an existing store is an error. Chunking must satisfy the snapshot parameter bounds. The configured maximum pack size must be between 8 MiB and the 1 GiB protocol maximum, and applies to new packs and GC rewrites. Configuration changes are atomic and writer-locked. Public clients do not need this file.
+- Index: `"MSYNCIX1" | pack count u32 | (pack ID, pack length u64)* | entry count u64 | (object ID, pack ordinal u32, offset u64, length u32)*`, big-endian, with packs and entries strictly sorted by ID. Reject a wrong name, a malformed table, a zero or oversized length, or a range outside the pack. At most 1,048,576 entries per index and per pack, and at most 1 GiB per pack.
+- Publication order: fsync the pack and rename it to its content name; write and fsync the index; fsync `v1/packs`; atomically replace `v1/refs/indexes`; then write the retained root and `latest`. Indexes below 65,536 entries are merged in tiers: when eight share a tier (`floor(log8(entries))`), they are replaced by one index. Pack bytes are never copied for this. Merged indexes are deleted after the new list is durable.
 - GC rewrites packs that contain unreachable objects, consolidates once 16 packs hold less than 64 MiB each, publishes a fresh index set, and only then deletes unreferenced packs and indexes.
-- Selective lookup pages use `hash("pack-lookup", bytes)`. A leaf is byte `L` followed by at most 256 sorted, unique `(object ID[32], pack ID[32], offset u64, length u32)` records. A branch is byte `B` followed by 16 `(present u8, child ID[32])` slots; absent slots are all zero. Integers are big-endian. Route by consecutive object-ID nibbles, high nibble first, at most 64 branches. Validate page digest, size, ordering, nonzero bounded object lengths, and ranges within the maximum pack size. A leaf is at most 19,457 bytes; a branch is 529 bytes. `v2/refs/lookup` is two lowercase hashes with newlines (130 bytes): `hash("lookup-generation", raw index-list bytes)` and root page ID. Publish pages durably before the pointer and snapshot refs. Rebuild if the generation differs from the current index list. Clients fetch only the selected route and cache leaf locations; on pointer 404 they fall back to the legacy indexes. GC publishes a new tree before removing obsolete pages/packs; readers retry missing pages/locations through the current pointer.
+- Selective lookup pages use `hash("pack-lookup", bytes)`. A leaf is byte `L` followed by at most 256 sorted, unique `(object ID[32], pack ID[32], offset u64, length u32)` records. A branch is byte `B` followed by 16 `(present u8, child ID[32])` slots; absent slots are all zero. Integers are big-endian. Route by consecutive object-ID nibbles, high nibble first, at most 64 branches. Validate page digest, size, ordering, nonzero bounded object lengths, and ranges within the maximum pack size. A leaf is at most 19,457 bytes; a branch is 529 bytes. `v1/refs/lookup` is two lowercase hashes with newlines (130 bytes): `hash("lookup-generation", raw index-list bytes)` and root page ID. Publish pages durably before the pointer and snapshot refs. Rebuild if the generation differs from the current index list. Clients fetch only the selected route and cache leaf locations; a missing or malformed lookup pointer is an error. GC publishes a new tree before removing obsolete pages/packs; readers retry missing pages/locations through the current pointer.
 - Named refs independently retain their snapshot for GC. Names are case-sensitive, 1–128 ASCII alphanumeric/dot/underscore/hyphen characters, starting with an alphanumeric; `latest`, `indexes`, and valid snapshot hashes are reserved. Read at most 4096 bytes and validate the embedded name, snapshot ID, and timestamp. Creating a name must reject an existing name under the writer lock. The timestamp records name creation, never inferred snapshot age. Named publication writes the ref atomically after durable objects/indexes and before hash retention and latest; these references are not one transaction. Clients may resolve a name once and pin its snapshot for the operation. Missing or malformed named refs fail closed. GC ignores only `.tmp-` atomic-write remnants, not malformed named references.
-- The store directory is the HTTP document root. Snapshot objects are stored in packs like all other objects; no separate snapshot endpoint or dynamic URL rewriting is required. Keep temporary files, locks, journals, and private state outside the served `v2/` tree, and disable directory listings.
+- The store directory is the HTTP document root. Snapshot objects are stored in packs like all other objects; no separate snapshot endpoint or dynamic URL rewriting is required. Keep temporary files, locks, journals, and private state outside the served `v1/` tree, and disable directory listings.
 - Never overwrite a different existing object at the same hash. By default, publishers read existing objects back and compare their bytes before reuse. An explicit fast mode accepts an existing object whose stored length matches; it cannot detect same-length corruption.
 - Bound concurrent downloads and open file descriptors.
 - Maintain a persistent cache of verified metadata only on clients. Content chunks belong in the publisher store and installed files, never in a redundant client cache. Client metadata and retained/pending roots reside in `.mersync/metadata.db` (SQLite), with no per-object cache files. Metadata is rehashed on use.
@@ -88,10 +88,10 @@ The protocol consists exclusively of static files retrieved with GET (and option
 
 Paths relative to the source base URL:
 ```
-GET v2/refs/latest                              -> 64 lowercase hex characters + newline
-GET v2/refs/indexes                             -> index list (revalidate like latest)
-GET v2/packs/{index}.idx                        -> immutable index
-GET v2/packs/{pack}.pack  Range: bytes=a-b      -> 206 with exactly those bytes
+GET v1/refs/latest                              -> 64 lowercase hex characters + newline
+GET v1/refs/indexes                             -> index list (revalidate like latest)
+GET v1/packs/{index}.idx                        -> immutable index
+GET v1/packs/{pack}.pack  Range: bytes=a-b      -> 206 with exactly those bytes
 ```
 
 - Hosts must support single byte-range requests; a 200 response to a range request is an error. Clients cache index entries as metadata, fetch only indexes they have not seen, and forget unlisted ones. If an index or pack returns 404 (merged or collected meanwhile), they reload the list and relocate the object, with a bounded number of reloads.
@@ -101,7 +101,7 @@ GET v2/packs/{pack}.pack  Range: bytes=a-b      -> 206 with exactly those bytes
 - HTTPS in production; allow plain HTTP only in explicit test/local mode.
 - Validate ref syntax, content lengths when supplied, object size limits, and object digests. Apply request timeouts and retries with exponential backoff and jitter; treat 404 as an unavailable ref/object with a clear error.
 - Use HTTP/2 multiplexing when supported by the host; HTTP/1.1 must also work. Keep requests concurrent but bounded.
-- Configure immutable object, pack and index responses with long-lived caching (e.g. `Cache-Control: public, max-age=31536000, immutable`). Configure refs, including `v2/refs/indexes`, for revalidation (e.g. `Cache-Control: no-cache`); ETags and conditional GET are optional host features. The client must not require custom response headers or dynamic endpoints.
+- Configure immutable object, pack and index responses with long-lived caching (e.g. `Cache-Control: public, max-age=31536000, immutable`). Configure refs, including `v1/refs/indexes`, for revalidation (e.g. `Cache-Control: no-cache`); ETags and conditional GET are optional host features. The client must not require custom response headers or dynamic endpoints.
 - Snapshot objects and chunks must remain accessible while their published snapshot is retained.
 - A `latest` ref may advance during sync; the client pins the resolved target hash and MUST NOT silently switch target mid-run.
 - Snapshot root hashes provide integrity against corruption, NOT authenticity. Provide a trust mechanism (e.g. Ed25519 signatures over snapshot root and metadata, pinned public key) before production deployment; HTTPS alone does not secure a compromised origin.

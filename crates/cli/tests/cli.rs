@@ -172,7 +172,7 @@ fn quiet_prints_nothing_and_debug_traces_store_reads() {
         .unwrap();
     assert!(out.status.success());
     let traces = String::from_utf8(out.stderr).unwrap();
-    assert!(traces.contains("v2/refs/latest [whole file]"), "{traces}");
+    assert!(traces.contains("v1/refs/latest [whole file]"), "{traces}");
     assert!(
         traces.contains("(chunks)") && traces.contains("bytes="),
         "{traces}"
@@ -523,7 +523,7 @@ fn named_versions_dates_targets_and_gc() {
         .unwrap()
         .to_owned();
     assert_eq!(
-        json(cwd, &["store", "tag", "repo", "stable", "--target", "v1.0"])["snapshot"],
+        json(cwd, &["store", "tag", "repo", "stable", "v1.0"])["snapshot"],
         a
     );
     assert_eq!(json(cwd, &["store", "status", "repo"])["named_refs"], 3);
@@ -563,9 +563,9 @@ fn named_versions_dates_targets_and_gc() {
             > 0
     );
     // Malformed refs must stop cleanup rather than lose their protection silently.
-    fs::write(cwd.join("repo/v2/refs/names/broken"), b"{}").unwrap();
+    fs::write(cwd.join("repo/v1/refs/names/broken"), b"{}").unwrap();
     fails(cwd, &["store", "gc", "repo", "--apply"]);
-    fs::remove_file(cwd.join("repo/v2/refs/names/broken")).unwrap();
+    fs::remove_file(cwd.join("repo/v1/refs/names/broken")).unwrap();
     mersync(cwd, &["store", "gc", "repo", "--apply"]);
     assert_eq!(json(cwd, &["store", "status", "repo"])["latest"], b);
 }
@@ -691,10 +691,6 @@ fn store_tag_accepts_a_positional_version() {
         json(cwd, &["store", "tag", "repo", "current"])["snapshot"],
         latest
     );
-    assert_eq!(
-        json(cwd, &["store", "tag", "repo", "legacy", "--target", &old])["snapshot"],
-        old
-    );
     assert!(
         fails(
             cwd,
@@ -708,11 +704,11 @@ fn store_tag_accepts_a_positional_version() {
                 "latest"
             ]
         )
-        .contains("cannot be used with")
+        .contains("unexpected argument")
     );
     fails(cwd, &["store", "tag", "repo", "invalid", "missing-version"]);
     let refs = json(cwd, &["store", "refs", "repo"]);
-    assert_eq!(refs["refs"].as_array().unwrap().len(), 4);
+    assert_eq!(refs["refs"].as_array().unwrap().len(), 3);
     assert_eq!(json(cwd, &["store", "status", "repo"])["latest"], latest);
 }
 
@@ -753,7 +749,7 @@ fn verbose_diff_weights_transfer_by_chunk_lengths() {
 }
 
 #[test]
-fn reindex_upgrades_existing_store_without_changing_versions() {
+fn reindex_repairs_lookup_without_changing_versions() {
     let t = tempfile::tempdir().unwrap();
     let cwd = t.path();
     fs::create_dir(cwd.join("source")).unwrap();
@@ -761,12 +757,15 @@ fn reindex_upgrades_existing_store_without_changing_versions() {
     let snapshot =
         json(cwd, &["store", "publish", "source", "repo", "--name", "v1"])["root"].clone();
     let refs = json(cwd, &["store", "refs", "repo"]);
-    fs::remove_file(cwd.join("repo/v2/refs/lookup")).unwrap();
+    fs::remove_file(cwd.join("repo/v1/refs/lookup")).unwrap();
     let root = json(cwd, &["store", "reindex", "repo"])["lookup"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(cwd.join(format!("repo/v2/lookup/{root}.lix")).is_file());
+    assert!(
+        cwd.join(format!("repo/v1/lookup/{}/{root}.lix", &root[..2]))
+            .is_file()
+    );
     assert_eq!(json(cwd, &["store", "status", "repo"])["latest"], snapshot);
     assert_eq!(json(cwd, &["store", "refs", "repo"]), refs);
     mersync(cwd, &["clone", &file_url(&cwd.join("repo")), "copy"]);
@@ -878,6 +877,12 @@ fn store_init_and_config_persist_defaults_and_publish_overrides() {
         json(cwd, &["store", "config", "repo"])["config"],
         updated["config"]
     );
-    fs::write(cwd.join("repo/private/config.json"), b"{\"version\":999}").unwrap();
+    let mut unsupported = updated["config"].clone();
+    unsupported["version"] = serde_json::json!(999);
+    fs::write(
+        cwd.join("repo/private/config.json"),
+        serde_json::to_vec(&unsupported).unwrap(),
+    )
+    .unwrap();
     assert!(fails(cwd, &["store", "status", "repo"]).contains("unsupported store config version"));
 }

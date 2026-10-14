@@ -48,13 +48,13 @@ impl Store {
         validate_ref_name(name)?;
         NamedRef::decode(
             name,
-            &bounded_read(&self.root.join("v2/refs/names").join(name), 4096)?,
+            &bounded_read(&self.root.join("v1/refs/names").join(name), 4096)?,
         )
     }
 
     /// List named references in name order. Caller holds the writer lock.
     pub fn named_refs(&self) -> Result<Vec<NamedRef>> {
-        let path = self.root.join("v2/refs/names");
+        let path = self.root.join("v1/refs/names");
         let entries = match fs::read_dir(path) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -89,7 +89,7 @@ impl Store {
             created_at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
         };
         atomic_write(
-            &self.root.join("v2/refs/names").join(name),
+            &self.root.join("v1/refs/names").join(name),
             &serde_json::to_vec(&value).or_invalid()?,
         )?;
         Ok(value)
@@ -101,7 +101,7 @@ impl Store {
             return Err(invalid("named refs require a published store"));
         }
         validate_ref_name(name)?;
-        match fs::symlink_metadata(self.root.join("v2/refs/names").join(name)) {
+        match fs::symlink_metadata(self.root.join("v1/refs/names").join(name)) {
             Ok(_) => Err(invalid(format!("ref already exists: {name}"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -112,7 +112,7 @@ impl Store {
     /// Caller holds the writer lock.
     pub fn delete_ref(&self, name: &str) -> Result<()> {
         self.named_ref(name)?;
-        let path = self.root.join("v2/refs/names").join(name);
+        let path = self.root.join("v1/refs/names").join(name);
         remove_if_present(&path)?;
         sync_dir(path.parent().unwrap())
     }

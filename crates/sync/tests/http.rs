@@ -149,7 +149,7 @@ fn static_http_sync_incremental_reuse_ref_pinning_and_retry() {
     fs::write(src.join("big"), &edited).unwrap();
     fs::remove_file(src.join("removed")).unwrap();
     let b = publish(&src, &repo, Params::default(), false).unwrap();
-    fs::write(repo.root.join("v2/refs/latest"), format!("{a}\n")).unwrap();
+    fs::write(repo.root.join("v1/refs/latest"), format!("{a}\n")).unwrap();
     // The first range request to A's pack is cut short once.
     let truncated = pack_request(&repo, a);
     let server = Server::new(repo.root.clone(), Some(b), Some(truncated.clone()));
@@ -369,7 +369,7 @@ fn coalesced_ranges_prefetch_and_relocation_after_server_gc() {
 
 /// A cold lookup must transfer bounded pages, independent of the full index size.
 #[test]
-fn selective_lookup_avoids_unrelated_indexes_and_survives_legacy_servers() {
+fn selective_lookup_requires_valid_lookup_and_avoids_unrelated_indexes() {
     let t = tempfile::tempdir().unwrap();
     let repo = Store::new(t.path().join("repo")).unwrap();
     let guard = repo.writer_lock().unwrap();
@@ -409,19 +409,18 @@ fn selective_lookup_avoids_unrelated_indexes_and_survives_legacy_servers() {
     assert_eq!(warm.data(id, 8).unwrap(), bytes);
     assert_eq!(warm.metrics.metadata_bytes, 0);
     assert_eq!(warm.metrics.requests, 1);
-    // Old stores remain readable through the original whole-index fallback.
+    // Missing lookup metadata must fail, even when complete indexes are available.
     let reference = fs::read(repo.root.join(mersync_store::LOOKUP_REF)).unwrap();
     fs::remove_file(repo.root.join(mersync_store::LOOKUP_REF)).unwrap();
-    let mut legacy = UrlSource::new(
+    let mut missing = UrlSource::new(
         &server.url,
-        Store::metadata(t.path().join("legacy")).unwrap(),
+        Store::metadata(t.path().join("missing")).unwrap(),
         true,
     )
     .unwrap();
-    assert_eq!(legacy.data(id, 8).unwrap(), bytes);
-    assert!(legacy.metrics.metadata_bytes > 500_000);
+    assert!(missing.data(id, 8).is_err());
     assert!(
-        server
+        !server
             .requests
             .lock()
             .unwrap()
@@ -437,5 +436,28 @@ fn selective_lookup_avoids_unrelated_indexes_and_survives_legacy_servers() {
     )
     .unwrap();
     assert!(corrupt.data(id, 8).is_err());
+    let (_, root) = mersync_store::parse_lookup_ref(&reference).unwrap();
     fs::write(repo.root.join(mersync_store::LOOKUP_REF), reference).unwrap();
+    // Flat pages are not an alternate protocol path.
+    let flat = format!("v1/lookup/{root}.lix");
+    fs::rename(
+        repo.root.join(mersync_store::lookup_url(root)),
+        repo.root.join(&flat),
+    )
+    .unwrap();
+    let mut missing_page = UrlSource::new(
+        &server.url,
+        Store::metadata(t.path().join("missing-page")).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert!(missing_page.data(id, 8).is_err());
+    assert!(
+        !server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with(&flat))
+    );
 }

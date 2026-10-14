@@ -1,20 +1,20 @@
-//! Store layout v2: objects appended to immutable pack files.
+//! Store layout v1: objects appended to immutable pack files.
 //!
 //! ```text
-//! v2/refs/latest            snapshot root hash + LF
-//! v2/refs/indexes           live index IDs, one lowercase hash + LF each, sorted
-//! v2/refs/lookup            legacy-list generation and selective lookup root
-//! v2/lookup/<hash>.lix      bounded hash-routed location page
-//! v2/packs/<pack>.pack      concatenated object bytes; <pack> hashes the whole pack
-//! v2/packs/<index>.idx      object locations in one or more packs (see `encode_index`)
+//! v1/refs/latest            snapshot root hash + LF
+//! v1/refs/indexes           live index IDs, one lowercase hash + LF each, sorted
+//! v1/refs/lookup            index-list generation and selective lookup root
+//! v1/lookup/<prefix>/<hash>.lix      bounded hash-routed location page
+//! v1/packs/<pack>.pack      concatenated object bytes; <pack> hashes the whole pack
+//! v1/packs/<index>.idx      object locations in one or more packs (see `encode_index`)
 //! private/index.db          publisher lookup table, rebuilt from the idx files
 //! ```
 //!
 //! A publication appends new objects to one temporary pack, then makes the pack, an
 //! index covering it, the index list and finally the refs durable in that order.
 //! Small indexes are merged as they accumulate (pack bytes are never copied for
-//! this), preserving compatibility with older clients. New readers locate an object
-//! through bounded lookup pages and fetch its byte range; GC rewrites dead packs.
+//! this). Cold syncs use compact indexes; selective readers locate objects through
+//! bounded lookup pages and fetch their byte ranges. GC rewrites dead packs.
 use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -23,8 +23,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub const INDEX_LIST: &str = "v2/refs/indexes";
-const INDEX_MAGIC: &[u8; 8] = b"MSYNCIX2";
+pub const INDEX_LIST: &str = "v1/refs/indexes";
+const INDEX_MAGIC: &[u8; 8] = b"MSYNCIX1";
 const PACK_REF: usize = 32 + 8;
 const ENTRY: usize = 32 + 4 + 8 + 4;
 /// A pack is closed when it would exceed either bound.
@@ -64,18 +64,18 @@ pub struct PackIndex {
 
 /// Return the local path of a named pack or index with the supplied extension.
 pub fn pack_path(root: &Path, name: Id, ext: &str) -> PathBuf {
-    root.join("v2/packs").join(format!("{name}.{ext}"))
+    root.join("v1/packs").join(format!("{name}.{ext}"))
 }
-/// Return the relative v2 URL of a named pack or index with the supplied extension.
+/// Return the relative v1 URL of a named pack or index with the supplied extension.
 pub fn pack_url(name: Id, ext: &str) -> String {
-    format!("v2/packs/{name}.{ext}")
+    format!("v1/packs/{name}.{ext}")
 }
 /// Hash encoded index bytes using the pack-index domain.
 pub fn index_id(bytes: &[u8]) -> Id {
     mersync_core::hash("pack-index", bytes)
 }
 
-/// Encode an index in the v2 binary format.
+/// Encode an index in the v1 binary format.
 ///
 /// `magic | pack count u32 | (pack id, pack length u64)* | entry count u64 |
 /// (object id, pack ordinal u32, offset u64, length u32)*`, big-endian. Packs and
@@ -497,7 +497,7 @@ impl Store {
     /// # Panics
     /// Panics if this store is not a published pack store.
     pub(super) fn pack_index(&self) -> &Index {
-        self.packs.as_ref().expect("v2 store")
+        self.packs.as_ref().expect("v1 store")
     }
     /// Return the shared publication-batch writer slot, if batching is enabled.
     fn pack_writer(&self) -> Option<&Arc<Mutex<Option<Writer>>>> {
@@ -661,7 +661,7 @@ impl Store {
             index.entries.len(),
             merged.len()
         );
-        let dir = self.root.join("v2/packs");
+        let dir = self.root.join("v1/packs");
         write_synced(&dir, &format!("{name}.idx"), &bytes)?;
         sync_dir(&dir)?;
         let mut list = read_list(&self.root)?;
@@ -749,7 +749,7 @@ impl Store {
         if dry_run {
             return Ok((objects, bytes));
         }
-        let dir = self.root.join("v2/packs");
+        let dir = self.root.join("v1/packs");
         if !rewrite.is_empty() {
             let list = read_list(&self.root)?;
             // Locations change below; a crash before the new list forces a rebuild.
@@ -862,7 +862,7 @@ mod tests {
     }
     /// Count files with the given extension in the store's pack directory.
     fn files(root: &Path, ext: &str) -> usize {
-        fs::read_dir(root.join("v2/packs"))
+        fs::read_dir(root.join("v1/packs"))
             .unwrap()
             .filter(|e| {
                 e.as_ref()
@@ -1071,6 +1071,10 @@ mod tests {
             entries: vec![(Id([1; 32]), loc(0, 5)), (Id([2; 32]), loc(5, 3))],
         };
         let good = encode_index(&index);
+        assert_eq!(&good[..8], b"MSYNCIX1");
+        let mut unsupported = good.clone();
+        unsupported[7] = b'2';
+        assert!(parse_index(&unsupported, index_id(&unsupported)).is_err());
         assert_eq!(parse_index(&good, index_id(&good)).unwrap(), index);
         assert!(parse_index(&good, Id([8; 32])).is_err());
         let truncated = &good[..good.len() - 1];

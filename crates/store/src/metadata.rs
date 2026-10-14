@@ -141,7 +141,7 @@ impl Store {
             )
             .map_err(sql)
     }
-    /// Indexes of a v2 source whose locations are cached.
+    /// Indexes of a v1 source whose locations are cached.
     pub fn known_indexes(&self) -> Result<BTreeSet<Id>> {
         let c = self.connection()?;
         let mut stmt = c.prepare("SELECT id FROM pack_indexes").map_err(sql)?;
@@ -152,20 +152,21 @@ impl Store {
     }
     /// Switch lookup generations atomically, dropping obsolete cached locations.
     /// Immutable metadata objects remain useful across generations.
-    pub fn use_lookup_root(&self, root: Option<Id>) -> Result<()> {
-        if self.metadata_refs("lookup")? == root.into_iter().collect::<Vec<_>>() {
+    pub fn use_lookup_root(&self, root: Id) -> Result<()> {
+        if self.metadata_refs("lookup")? == vec![root] {
             return Ok(());
         }
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql)?;
         tx.execute_batch("DELETE FROM pack_objects; DELETE FROM pack_indexes; DELETE FROM refs WHERE kind='lookup';").map_err(sql)?;
-        if let Some(id) = root {
-            tx.execute("INSERT INTO refs VALUES ('lookup', ?1)", params![&id.0[..]])
-                .map_err(sql)?;
-        }
+        tx.execute(
+            "INSERT INTO refs VALUES ('lookup', ?1)",
+            params![&root.0[..]],
+        )
+        .map_err(sql)?;
         tx.commit().map_err(sql)
     }
-    /// Cache a validated index of a v2 source.
+    /// Cache a validated index of a v1 source.
     pub fn add_index(&self, name: Id, index: &PackIndex) -> Result<()> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql)?;
@@ -390,7 +391,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(s.metadata_objects().unwrap().len(), 1);
-        assert!(!s.root.join("v2").exists());
+        assert!(!s.root.join("v1").exists());
         let guard = s.writer_lock().unwrap();
         assert!(s.writer_lock().is_err());
         drop(guard);

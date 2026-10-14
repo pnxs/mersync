@@ -53,23 +53,23 @@ Source hardlinks are preserved automatically, including links across directories
 
 A snapshot's flag records whether it contains hardlink groups, so clients skip group checks for trees without links.
 
-Expose `repo/v2/` with nginx, Apache, or another static server that supports byte-range requests. See [docs/nginx.conf](docs/nginx.conf) for a local nginx configuration. Allow public access only to `v2/packs/`, `v2/refs/latest`, `v2/refs/indexes`, `v2/refs/lookup`, and `v2/lookup/`, plus `v2/refs/names/` for named versions, and keep `private/` inaccessible. No application server or `serve` command is needed.
+Expose `repo/v1/` with nginx, Apache, or another static server that supports byte-range requests. See [docs/nginx.conf](docs/nginx.conf) for a local nginx configuration. Allow public access only to `v1/packs/`, `v1/refs/latest`, `v1/refs/indexes`, `v1/refs/lookup`, and `v1/lookup/`, plus `v1/refs/names/` for named versions, and keep `private/` inaccessible. No application server or `serve` command is needed.
 
 Opening or creating a store installs `private/.htaccess` with `Require all denied` if the file is missing. Existing administrator files are preserved. Apache 2.4 honors this only when authorization overrides are enabled for that directory (`AllowOverride AuthConfig`, `AllowOverride All`, or an appropriate `AllowOverrideList`); see [Apache's override documentation](https://httpd.apache.org/docs/current/en/mod/overrides.html). This file is not a universal HTTP access control: nginx and other servers that ignore `.htaccess` still need server-side restrictions. The nginx example explicitly denies `/private/`.
 
 ### Selective index loading
 
-New publications maintain a hash-routed lookup tree. On a cache miss the client reads the 130-byte `v2/refs/lookup` pointer, follows only the routing pages for the object's hash, then fetches the matching leaf. Routing pages are 529 bytes; leaves contain at most 256 locations (19,457 bytes). No complete `.idx` files or index list are needed on this path. Leaf locations persist in the client SQLite cache; routing pages use a bounded in-memory cache. Packs remain range-readable and use the configured size cap (1 GiB by default), with at most 1,048,576 objects each.
+New publications maintain a hash-routed lookup tree. On a cache miss the client reads the 130-byte `v1/refs/lookup` pointer, follows only the routing pages for the object's hash, then fetches the matching leaf. Routing pages are 529 bytes; leaves contain at most 256 locations (19,457 bytes). No complete `.idx` files or index list are needed on this path. Leaf locations persist in the client SQLite cache; routing pages use a bounded in-memory cache. Packs remain range-readable and use the configured size cap (1 GiB by default), with at most 1,048,576 objects each.
 
-Upgrade an existing store without republishing its data:
+Rebuild lookup pages without republishing the stored data:
 
 ```console
 $ mersync store reindex ./repo
 ```
 
-Serve `v2/refs/lookup` and `v2/lookup/*.lix` using the updated nginx configuration. Publishing also upgrades existing stores automatically. Old servers that return 404 for the lookup pointer use the original whole-index fallback; old clients can still use the retained `.idx` files. An advertised malformed lookup is an error, not a reason to fall back.
+Serve `v1/refs/lookup` and `v1/lookup/<prefix>/*.lix` using the supplied nginx configuration. Lookup pages use the first two hexadecimal hash characters as a directory prefix, for example `v1/lookup/ab/ab….lix`. Lookup metadata is required; missing or malformed pointers fail. Flat lookup paths and previous development layouts are unsupported. Recreate and republish development stores using the current format; simply renaming a directory does not convert the pack hash domain or index header.
 
-Publication rewrites only affected lookup paths. GC rebuilds locations and removes obsolete lookup pages; clients refresh and retry if a page or pack disappears during GC. Lookup pages add publisher disk space alongside legacy indexes, trading that space for selective client downloads. A full-store scan may still load every leaf; the benefit is avoiding unrelated locations during partial access and incremental updates. Changes to the lookup root clear obsolete cached locations but preserve cached snapshot metadata.
+Publication rewrites only affected lookup paths. GC rebuilds locations and removes obsolete lookup pages; clients refresh and retry if a page or pack disappears during GC. Lookup pages add publisher disk space alongside compact pack indexes, trading that space for selective client downloads. A full-store scan may still load every leaf; the benefit is avoiding unrelated locations during partial access and incremental updates. Changes to the lookup root clear obsolete cached locations but preserve cached snapshot metadata.
 
 ## Complete snapshots
 
@@ -120,7 +120,7 @@ mersync clone "file://$(pwd)/repo" ./installed
 mersync -C ./installed verify
 ```
 
-The URL points to the store root containing `v2/`, uses an absolute local path, and percent-encodes special characters (for example, `%20` for a space). No `--allow-http` is needed. Local sync supports both snapshots and incremental packages, verifies object hashes, and caches metadata in `.mersync/metadata.db`. Retention and recovery markers are written to the destination database; the source store is only read. The JSON `http` metrics field also reports local reads, with `requests` remaining zero.
+The URL points to the store root containing `v1/`, uses an absolute local path, and percent-encodes special characters (for example, `%20` for a space). No `--allow-http` is needed. Local sync supports both snapshots and incremental packages, verifies object hashes, and caches metadata in `.mersync/metadata.db`. Retention and recovery markers are written to the destination database; the source store is only read. The JSON `http` metrics field also reports local reads, with `requests` remaining zero.
 
 ## Incremental import packages
 
@@ -173,11 +173,11 @@ $ mersync store untag ./repo stable          # preview
 $ mersync store untag ./repo stable --apply
 ```
 
-`store tag DIR NAME [HASH_OR_NAME]` creates a name for a given snapshot hash or existing named version; omitting the version defaults to `latest`. The existing `--target HASH_OR_NAME` option is also supported, but cannot be combined with the positional version. Names use 1–128 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. `latest`, `indexes`, and snapshot hashes are reserved. Names are immutable: an existing name is rejected even if its target is unchanged. Delete it explicitly before reusing it.
+`store tag DIR NAME [HASH_OR_NAME]` creates a name for a given snapshot hash or existing named version; omitting the version defaults to `latest`. Names use 1–128 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. `latest`, `indexes`, and snapshot hashes are reserved. Names are immutable: an existing name is rejected even if its target is unchanged. Delete it explicitly before reusing it.
 
 Each named ref contains `name`, `snapshot`, and `created_at` (UTC RFC 3339). The date records creation of the name, not the original snapshot. Multiple names can point to the same snapshot with different dates; old unnamed snapshots have no inferred date. `store refs --json` exposes this metadata, and `store versions` includes it alongside root hashes. `clone`, `sync`, and `export --target` accept names as well as hashes and resolve them once per operation.
 
-Named refs independently protect snapshots from GC. To collect an old named version, delete all its names with `untag --apply` and release its automatic hash retention with `forget --apply`, then run `gc --apply`. Latest always remains protected. Ref deletion previews by default. Ref files are public JSON under `v2/refs/names/`; allow that path in static hosting (see the updated nginx example). Publication writes packs before the named ref and then updates latest; interruption can leave a valid named ref while latest still points at the previous publication.
+Named refs independently protect snapshots from GC. To collect an old named version, delete all its names with `untag --apply` and release its automatic hash retention with `forget --apply`, then run `gc --apply`. Latest always remains protected. Ref deletion previews by default. Ref files are public JSON under `v1/refs/names/`; allow that path in static hosting (see the updated nginx example). Publication writes packs before the named ref and then updates latest; interruption can leave a valid named ref while latest still points at the previous publication.
 
 ## Inspect, diff and garbage collection
 

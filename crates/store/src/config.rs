@@ -6,7 +6,7 @@ pub const STORE_CONFIG: &str = "private/config.json";
 
 /// Local publisher defaults. Clients use the parameters recorded in each snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct StoreConfig {
     pub version: u32,
     pub min_chunk: u64,
@@ -55,13 +55,8 @@ impl StoreConfig {
         Ok(())
     }
     pub(crate) fn load(root: &Path) -> Result<Self> {
-        let config = match bounded_read(&root.join(STORE_CONFIG), 16384) {
-            Ok(bytes) => serde_json::from_slice(&bytes).or_invalid()?,
-            Err(mersync_core::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                Self::default()
-            }
-            Err(e) => return Err(e),
-        };
+        let config: Self =
+            serde_json::from_slice(&bounded_read(&root.join(STORE_CONFIG), 16384)?).or_invalid()?;
         config.validate()?;
         Ok(config)
     }
@@ -184,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_config_fails_on_open_and_legacy_defaults_remain_available() {
+    fn invalid_or_missing_config_fails_on_open() {
         let t = tempfile::tempdir().unwrap();
         Store::new(t.path()).unwrap();
         for bad in [
@@ -198,9 +193,6 @@ mod tests {
             assert!(Store::open(t.path()).is_err(), "{bad}");
         }
         std::fs::remove_file(t.path().join(STORE_CONFIG)).unwrap();
-        assert_eq!(
-            Store::open(t.path()).unwrap().config(),
-            &StoreConfig::default()
-        );
+        assert!(Store::open(t.path()).is_err());
     }
 }

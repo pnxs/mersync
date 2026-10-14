@@ -217,7 +217,15 @@ impl Store {
     /// Open or create a published pack store.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        let config = StoreConfig::load(&root)?;
+        let existing = root.join(INDEX_LIST).exists();
+        if !existing && root.join("private/index.db").exists() {
+            return Err(invalid("unsupported or incomplete store layout"));
+        }
+        let config = if existing || root.join(STORE_CONFIG).exists() {
+            StoreConfig::load(&root)?
+        } else {
+            StoreConfig::default()
+        };
         if root.join("metadata.db").exists() {
             return Err(invalid(format!(
                 "{} is a client metadata directory, not a store",
@@ -225,6 +233,12 @@ impl Store {
             )));
         }
         ensure_dir(&root.join("private/tmp"))?;
+        if !existing {
+            atomic_write(
+                &root.join(STORE_CONFIG),
+                &serde_json::to_vec_pretty(&config).map_err(|e| invalid(e.to_string()))?,
+            )?;
+        }
         // Install Apache's directory-level deny rule on new and existing stores.
         // Preserve administrator configuration, but never follow a symlink here.
         let access = root.join("private/.htaccess");
@@ -236,8 +250,8 @@ impl Store {
             }
             Err(e) => return Err(e.into()),
         }
-        ensure_dir(&root.join("v2/packs"))?;
-        ensure_dir(&root.join("v2/refs"))?;
+        ensure_dir(&root.join("v1/packs"))?;
+        ensure_dir(&root.join("v1/refs"))?;
         let list = root.join(INDEX_LIST);
         if !list.exists() {
             atomic_write(&list, b"")?;
@@ -261,9 +275,9 @@ impl Store {
         self
     }
 
-    /// Return the directory containing published v2 references.
+    /// Return the directory containing published v1 references.
     fn refs(&self) -> PathBuf {
-        self.root.join("v2/refs")
+        self.root.join("v1/refs")
     }
 
     /// Compare an existing object of `len` bytes with `b` according to the verify mode.

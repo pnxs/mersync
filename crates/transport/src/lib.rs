@@ -1,8 +1,5 @@
 use mersync_core::{Id, MAX_CHUNK, MAX_METADATA, Object, OrInvalid, Result, data_id, invalid};
-use mersync_store::{
-    INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, Root, Store, bounded_read,
-    open_nofollow, pack_url, parse_index, parse_list, parse_ref,
-};
+use mersync_store::{Location, Root, Store, bounded_read, open_nofollow, pack_url, parse_ref};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::Read,
@@ -130,7 +127,7 @@ impl Backend {
             let is_dir = |p: &str| {
                 std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.file_type().is_dir())
             };
-            if !is_dir("v2/refs") || !is_dir("v2/packs") {
+            if !is_dir("v1/refs") || !is_dir("v1/packs") {
                 return Err(invalid("file URL must point to a mersync store directory"));
             }
             return Ok(Self::File { root });
@@ -222,7 +219,7 @@ impl UrlSource {
     /// Resolve a public named reference once; callers pin the returned snapshot.
     pub fn named_target(&mut self, name: &str) -> Result<Id> {
         mersync_store::validate_ref_name(name)?;
-        let bytes = self.get(&format!("v2/refs/names/{name}"), 4096, Class::Metadata)?;
+        let bytes = self.get(&format!("v1/refs/names/{name}"), 4096, Class::Metadata)?;
         Ok(mersync_store::NamedRef::decode(name, &bytes)?.snapshot)
     }
 
@@ -256,8 +253,11 @@ impl UrlSource {
         }
         if let Backend::File { root } = &self.backend {
             let path = root.join(path);
-            if !std::fs::symlink_metadata(path.parent().unwrap())?.is_dir() {
-                return Err(invalid("unsafe source object/ref directory"));
+            match std::fs::symlink_metadata(path.parent().unwrap()) {
+                Ok(m) if m.is_dir() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+                _ => return Err(invalid("unsafe source object/ref directory")),
             }
             let b = match range {
                 None => match bounded_read(&path, limit) {
@@ -370,62 +370,16 @@ impl UrlSource {
         Err(invalid(format!("HTTP retrieval failed: {path}: {last}")))
     }
 
-    /// Cache newly listed indexes and forget removed ones. Returns false if a listed
-    /// index disappeared meanwhile (the publisher merged it), so the list is stale.
-    fn load_indexes(&mut self, list: &[u8]) -> Result<bool> {
-        self.refreshes += 1;
-        let list = parse_list(list)?;
-        let known = self.cache.known_indexes()?;
-        tracing::debug!(
-            "index list: {} indexes, {} new, {} dropped",
-            list.len(),
-            list.difference(&known).count(),
-            known.difference(&list).count()
-        );
-        for name in known.difference(&list) {
-            self.cache.forget_index(*name)?;
-        }
-        for name in list.difference(&known) {
-            let Some(idx) = self.fetch(
-                &pack_url(*name, "idx"),
-                MAX_INDEX_BYTES,
-                None,
-                Class::Metadata,
-            )?
-            else {
-                return Ok(false);
-            };
-            let index = parse_index(&idx, *name)?;
-            tracing::debug!(
-                "cached index {name}: {} objects in {} packs",
-                index.entries.len(),
-                index.packs.len()
-            );
-            self.cache.add_index(*name, &index)?;
-        }
-        Ok(true)
-    }
-
     fn refresh(&mut self) -> Result<bool> {
-        while self.refreshes < MAX_REFRESHES {
-            if let Some(bytes) =
-                self.fetch(mersync_store::LOOKUP_REF, 130, None, Class::Metadata)?
-            {
-                self.refreshes += 1;
-                let (_, root) = mersync_store::parse_lookup_ref(&bytes)?;
-                self.cache.use_lookup_root(Some(root))?;
-                self.lookup_root = Some(root);
-                return Ok(true);
-            }
-            // Servers without the optional lookup tree retain the original protocol.
-            self.lookup_root = None;
-            self.cache.use_lookup_root(None)?;
-            let list = self.get(INDEX_LIST, MAX_INDEX_LIST_BYTES, Class::Metadata)?;
-            if self.load_indexes(&list)? {
-                return Ok(true);
-            }
+        if self.refreshes >= MAX_REFRESHES {
+            return Ok(false);
         }
-        Ok(false)
+        let bytes = self.get(mersync_store::LOOKUP_REF, 130, Class::Metadata)?;
+        let (_, root) = mersync_store::parse_lookup_ref(&bytes)?;
+        self.cache.use_lookup_root(root)?;
+        self.lookup_root = Some(root);
+        self.refreshes += 1;
+        Ok(true)
     }
 
     fn locate(&mut self, id: Id) -> Result<Location> {
@@ -453,7 +407,7 @@ impl UrlSource {
         }
     }
 
-    /// Walk only the radix path selected by the object hash. No legacy index list
+    /// Walk only the radix path selected by the object hash. No complete index list
     /// or unrelated leaf is fetched. A removed page triggers root refresh/retry.
     fn lookup_location(&mut self, mut page: Id, wanted: Id) -> Result<Option<Location>> {
         use mersync_store::{LookupNode, MAX_LOOKUP_BYTES, PackIndex, lookup_url};
@@ -720,7 +674,7 @@ impl Source for UrlSource {
     }
 
     fn latest(&mut self) -> Result<Id> {
-        parse_ref(&self.get("v2/refs/latest", 65, Class::Metadata)?)
+        parse_ref(&self.get("v1/refs/latest", 65, Class::Metadata)?)
     }
 }
 

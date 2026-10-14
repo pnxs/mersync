@@ -37,7 +37,7 @@ A fresh store has no objects; this **does not mean a cold OS page cache**. Sourc
 
 ## Measurement history
 
-The sections below record measurements taken while the project still had a v1 store layout (one file per object) next to the pack layout. v1 has since been removed; the pack layout ("v2" below) is the only one. Case names in the recorded JSONL files predate the current benchmark: `publish-v2/` cases correspond to today's `publish/` cases.
+The historical measurements below use development labels “v1” for the removed loose-object prototype and “v2” for the pack prototype. These labels and recorded JSONL case names are preserved as measurement provenance; they do not describe supported formats. The current and only store format is the pack-based `v1/` layout described in SPEC.md. Historical `--format` commands below are no longer supported.
 
 ### Measured smoke run (2026-10-08)
 

@@ -19,7 +19,7 @@ class Static(http.server.SimpleHTTPRequestHandler):
     """Serve only the public store tree, with single byte ranges as nginx does."""
 
     def do_GET(self):
-        if not self.path.startswith('/v2/'):
+        if not self.path.startswith('/v1/'):
             self.send_error(404)
             return
         spec = self.headers.get('Range')
@@ -122,7 +122,7 @@ def main():
             if args.clients:
                 started = time.monotonic()
                 def request(_):
-                    with urllib.request.urlopen(f'{url}/v2/refs/latest', timeout=60) as response:
+                    with urllib.request.urlopen(f'{url}/v1/refs/latest', timeout=60) as response:
                         return len(response.read())
                 with concurrent.futures.ThreadPoolExecutor(max_workers=args.clients) as pool:
                     total = sum(pool.map(request, range(args.clients)))
