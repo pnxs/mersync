@@ -11,6 +11,7 @@ use std::{
 pub(super) struct MaterializedLinks {
     groups: BTreeMap<String, (Id, PathBuf)>,
     heal: bool,
+    files: u64,
     /// Staging root, so traces can show tree-relative paths.
     root: PathBuf,
 }
@@ -280,6 +281,10 @@ fn stage_dir(
             }
         };
         if e.kind == Kind::File {
+            links.files = links
+                .files
+                .checked_add(1)
+                .ok_or_else(|| invalid("file count overflow"))?;
             links.remember(e.hardlink.as_deref(), e.id, &p);
         }
         bytes = bytes
@@ -408,33 +413,47 @@ pub fn sync_snapshot(
     state: &Path,
     output: &Path,
 ) -> Result<SyncResult> {
+    let result = sync_snapshot_inner(source, target, state, output);
+    let reset = source.transfer_mode(TransferMode::Selective);
+    result.and_then(|report| reset.map(|()| report))
+}
+
+fn sync_snapshot_inner(
+    source: &mut dyn Source,
+    target: Id,
+    state: &Path,
+    output: &Path,
+) -> Result<SyncResult> {
     ensure_dir(state)?;
     ensure_dir(output)?;
     let state = state.canonicalize()?;
     let output = output.canonicalize()?;
-    
+
     if (state.starts_with(&output) && state != output.join(STATE_DIR)) || output.starts_with(&state)
     {
         return Err(invalid(
             "state/output must not overlap except for output/.mersync",
         ));
     }
-    
+
     let meta = output.join(STATE_DIR);
     ensure_dir(&meta)?;
-    
+
     let _state_lock = lock(&state)?;
     let _output_lock = if state != meta {
         Some(lock(&meta)?)
     } else {
         None
     };
-    
+
+    if active_root(&output)?.is_none() {
+        source.transfer_mode(TransferMode::FullMetadata)?;
+    }
     let (root, _) = tree::snapshot(source, target)?;
     validate_root(source, root)?;
     Config::bind(&state, &output)?;
     let journal_path = state.join("journal.json");
-    
+
     // After an interrupted sync the installed files are checked by content.
     let recovered = journal_path.exists();
     if recovered {
@@ -456,7 +475,7 @@ pub fn sync_snapshot(
         fs::remove_file(&journal_path)?;
         sync_dir(&state)?;
     }
-    
+
     let previous = active_root(&output)?;
     // A completed previous sync is trusted without walking the tree; kept files in
     // changed directories are checked while staging. After an interrupted sync the
@@ -476,7 +495,7 @@ pub fn sync_snapshot(
             true
         }
     };
-    
+
     tracing::debug!(
         "target {target}, installed {}, installed tree {}",
         previous.map_or("nothing".into(), |p| p.to_string()),
@@ -486,7 +505,7 @@ pub fn sync_snapshot(
             "untrusted, healing"
         }
     );
-    
+
     if previous == Some(target) && trusted {
         source.keep_root(Root::Installed, target)?;
         source.clear_pending(target)?;
@@ -498,12 +517,12 @@ pub fn sync_snapshot(
             unchanged: true,
         });
     }
-    
+
     let old_root = previous
         .map(|id| tree::snapshot(source, id).map(|s| s.0))
         .transpose()?;
     let mut changed_files = 0;
-    
+
     if let Some(previous) = previous {
         tree::diff(source, previous, target, |c| {
             if c.kind == Kind::File {
@@ -511,10 +530,8 @@ pub fn sync_snapshot(
             }
             Ok(())
         })?;
-    } else {
-        changed_files = count_files(source, root, 0)?;
     }
-    
+
     let mut journal = Journal {
         target,
         previous,
@@ -524,20 +541,19 @@ pub fn sync_snapshot(
     let (stage, _) = transaction_paths(&meta, &journal)?;
     atomic_write(&journal_path, &serde_json::to_vec(&journal).or_invalid()?)?;
     source.pending(target)?;
-    let bytes_written = stage_dir(
-        source,
-        root,
-        old_root,
-        &output,
-        &stage,
-        0,
-        &mut MaterializedLinks {
-            heal: !trusted,
-            root: stage.clone(),
-            ..Default::default()
-        },
-    )?;
-    
+    if previous.is_none() {
+        source.transfer_mode(TransferMode::FullContent)?;
+    }
+    let mut links = MaterializedLinks {
+        heal: !trusted,
+        root: stage.clone(),
+        ..Default::default()
+    };
+    let bytes_written = stage_dir(source, root, old_root, &output, &stage, 0, &mut links)?;
+    if previous.is_none() {
+        changed_files = links.files;
+    }
+
     // Reconstructed files were digest-checked while written and kept files were
     // checked when linked, so the staged tree is not walked again. Staged data must be durable before installation starts moving entries.
     sync_filesystem(&stage)?;

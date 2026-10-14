@@ -308,8 +308,8 @@ fn coalesced_ranges_prefetch_and_relocation_after_server_gc() {
     let chunks = chunk_leaves(&repo, big).len();
     {
         let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.iter().filter(|p| p.ends_with(".idx")).count(), 0);
-        assert!(requests.iter().any(|p| p.ends_with(".lix")));
+        assert_eq!(requests.iter().filter(|p| p.ends_with(".idx")).count(), 1);
+        assert!(!requests.iter().any(|p| p.ends_with(".lix")));
         // The big file's chunks are contiguous in the pack: one range request.
         let ranges = requests.iter().filter(|p| p.contains(".pack#")).count();
         let metadata = http.metrics.objects_reused;
@@ -459,5 +459,84 @@ fn selective_lookup_requires_valid_lookup_and_avoids_unrelated_indexes() {
             .unwrap()
             .iter()
             .any(|p| p.ends_with(&flat))
+    );
+}
+
+/// Cold installs share pack blocks across thousands of files, while updates stay selective.
+#[test]
+fn cold_sync_batches_across_files_and_incremental_sync_stays_small() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("source");
+    fs::create_dir(&src).unwrap();
+    let template = data(40 * 1024);
+    for dir in 0..20 {
+        let path = src.join(format!("dir-{dir:02}"));
+        fs::create_dir(&path).unwrap();
+        for file in 0..100u64 {
+            let mut bytes = template.clone();
+            let mut seed = dir * 100 + file + 1;
+            for byte in &mut bytes {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *byte ^= seed as u8;
+            }
+            fs::write(path.join(format!("file-{file:03}")), bytes).unwrap();
+        }
+    }
+    let repo = Store::new(t.path().join("repo")).unwrap();
+    let a = publish(&src, &repo, Params::default(), false).unwrap();
+    let server = Server::new(repo.root.clone(), None, None);
+    let state = t.path().join("state");
+    let out = t.path().join("out");
+    let mut http = UrlSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
+    let result = sync_snapshot(&mut http, a, &state, &out).unwrap();
+    assert_eq!(result.changed_files, 2000);
+    for dir in 0..20 {
+        for file in 0..100 {
+            let path = format!("dir-{dir:02}/file-{file:03}");
+            assert_eq!(
+                fs::read(out.join(&path)).unwrap(),
+                fs::read(src.join(path)).unwrap()
+            );
+        }
+    }
+    let cold_requests = http.metrics.requests;
+    let cold_bytes =
+        http.metrics.metadata_bytes + http.metrics.chunk_bytes + http.metrics.prefetch_bytes;
+    assert!(
+        cold_requests < 50,
+        "{cold_requests} requests for 2000 files"
+    );
+    assert!(
+        cold_bytes < 100 * 1024 * 1024,
+        "{cold_bytes} bytes for 78 MiB of files"
+    );
+    assert!(
+        !server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with(".lix"))
+    );
+    eprintln!("cold sync: {cold_requests} requests, {cold_bytes} bytes, 2000 files");
+    fs::write(src.join("dir-10/file-050"), b"small update").unwrap();
+    let b = publish(&src, &repo, Params::default(), false).unwrap();
+    let mut http = UrlSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
+    let before = server.requests.lock().unwrap().len();
+    sync_snapshot(&mut http, b, &state, &out).unwrap();
+    assert_eq!(
+        fs::read(out.join("dir-10/file-050")).unwrap(),
+        b"small update"
+    );
+    let bytes =
+        http.metrics.metadata_bytes + http.metrics.chunk_bytes + http.metrics.prefetch_bytes;
+    assert!(bytes < 256 * 1024, "{bytes} incremental bytes");
+    let requests = server.requests.lock().unwrap();
+    assert!(!requests[before..].iter().any(|p| p.ends_with(".idx")));
+    eprintln!(
+        "incremental sync: {} requests, {bytes} bytes",
+        http.metrics.requests
     );
 }

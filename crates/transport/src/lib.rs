@@ -1,11 +1,23 @@
 use mersync_core::{Id, MAX_CHUNK, MAX_METADATA, Object, OrInvalid, Result, data_id, invalid};
-use mersync_store::{Location, Root, Store, bounded_read, open_nofollow, pack_url, parse_ref};
+use mersync_store::{
+    INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, Root, Store, bounded_read,
+    open_nofollow, pack_url, parse_index, parse_list, parse_ref,
+};
 use std::{
     collections::{BTreeMap, VecDeque},
     io::Read,
     os::unix::fs::FileExt,
     time::Duration,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TransferMode {
+    Selective,
+    /// Resolve locations in bulk without speculative payload reads during validation.
+    FullMetadata,
+    /// Reconstruct a full installation using shared pack blocks.
+    FullContent,
+}
 
 pub trait Source {
     fn object(&mut self, id: Id) -> Result<Object>;
@@ -15,6 +27,11 @@ pub trait Source {
         wanted.iter().map(|&(id, n)| self.data(id, n)).collect()
     }
     fn latest(&mut self) -> Result<Id>;
+    /// Full installations may trade index bytes and bounded read-ahead for fewer roundtrips.
+    /// Restore Selective when the operation finishes, including on failure.
+    fn transfer_mode(&mut self, _mode: TransferMode) -> Result<()> {
+        Ok(())
+    }
     /// Hint that these objects will be requested soon; sources may fetch them together.
     fn prefetch(&mut self, _ids: &[Id]) {}
     fn pending(&mut self, _id: Id) -> Result<()> {
@@ -56,7 +73,7 @@ pub struct Metrics {
     pub requests: u64,
     pub metadata_bytes: u64,
     pub chunk_bytes: u64,
-    /// Coalesced speculative ranges (v2): objects of either kind requested together.
+    /// Speculative ranges and cold-sync blocks containing metadata and/or chunks.
     pub prefetch_bytes: u64,
     pub objects_reused: u64,
 }
@@ -166,6 +183,8 @@ pub fn check_url(url: &str, allow_http: bool) -> Result<()> {
 const RANGE_GAP: u64 = 16 * 1024;
 /// Upper bound on the bytes of one coalesced range request.
 const MAX_RANGE: u64 = 16 * 1024 * 1024;
+/// Aligned blocks shared across files during a full installation.
+const BULK_BLOCK: u64 = 8 * 1024 * 1024;
 /// Index list reloads per run; a miss after these is a missing object.
 const MAX_REFRESHES: u32 = 3;
 /// Bytes of not-yet-verified objects kept from coalesced range responses.
@@ -205,7 +224,26 @@ impl Stash {
 
 /// One coalesced range request: pack, byte range, and the located objects inside.
 type Run = (Id, u64, u64, Vec<(Location, usize)>);
+#[derive(Default)]
+struct BulkSpool {
+    file: Option<std::fs::File>,
+    blocks: BTreeMap<(Id, u64), (u64, usize)>,
+    length: u64,
+}
+
+struct PackWindow {
+    pack: Id,
+    start: u64,
+    bytes: Vec<u8>,
+}
+
 pub struct UrlSource {
+    bulk: bool,
+    read_ahead: bool,
+    pack_lengths: BTreeMap<Id, u64>,
+    windows: VecDeque<PackWindow>,
+    window_bytes: usize,
+    spool: BulkSpool,
     backend: Backend,
     refreshes: u32,
     stash: Stash,
@@ -225,6 +263,12 @@ impl UrlSource {
 
     pub fn new(url: &str, cache: Store, allow_http: bool) -> Result<Self> {
         Ok(Self {
+            bulk: false,
+            read_ahead: false,
+            pack_lengths: BTreeMap::new(),
+            windows: VecDeque::new(),
+            window_bytes: 0,
+            spool: BulkSpool::default(),
             backend: Backend::open(url, allow_http)?,
             refreshes: 0,
             stash: Stash::default(),
@@ -370,16 +414,63 @@ impl UrlSource {
         Err(invalid(format!("HTTP retrieval failed: {path}: {last}")))
     }
 
-    fn refresh(&mut self) -> Result<bool> {
-        if self.refreshes >= MAX_REFRESHES {
-            return Ok(false);
-        }
-        let bytes = self.get(mersync_store::LOOKUP_REF, 130, Class::Metadata)?;
-        let (_, root) = mersync_store::parse_lookup_ref(&bytes)?;
-        self.cache.use_lookup_root(root)?;
-        self.lookup_root = Some(root);
+    /// Cache newly listed indexes and forget removed ones. Returns false if a listed
+    /// index disappeared meanwhile (the publisher merged it), so the list is stale.
+    fn load_indexes(&mut self, list: &[u8]) -> Result<bool> {
         self.refreshes += 1;
+        let list = parse_list(list)?;
+        let known = self.cache.known_indexes()?;
+        tracing::debug!(
+            "index list: {} indexes, {} new, {} dropped",
+            list.len(),
+            list.difference(&known).count(),
+            known.difference(&list).count()
+        );
+        for name in known.difference(&list) {
+            self.cache.forget_index(*name)?;
+        }
+        // Bulk transfers need pack lengths as well as locations. Reload the compact
+        // indexes once even if a previous selective lookup populated this cache.
+        for name in &list {
+            let Some(idx) = self.fetch(
+                &pack_url(*name, "idx"),
+                MAX_INDEX_BYTES,
+                None,
+                Class::Metadata,
+            )?
+            else {
+                return Ok(false);
+            };
+            let index = parse_index(&idx, *name)?;
+            tracing::debug!(
+                "cached index {name}: {} objects in {} packs",
+                index.entries.len(),
+                index.packs.len()
+            );
+            self.pack_lengths
+                .extend(index.packs.iter().map(|(&id, &n)| (id, n)));
+            self.cache.add_index(*name, &index)?;
+        }
         Ok(true)
+    }
+
+    fn refresh(&mut self) -> Result<bool> {
+        while self.refreshes < MAX_REFRESHES {
+            let bytes = self.get(mersync_store::LOOKUP_REF, 130, Class::Metadata)?;
+            let (_, root) = mersync_store::parse_lookup_ref(&bytes)?;
+            self.cache.use_lookup_root(root)?;
+            self.lookup_root = Some(root);
+            if self.bulk {
+                let list = self.get(INDEX_LIST, MAX_INDEX_LIST_BYTES, Class::Metadata)?;
+                if self.load_indexes(&list)? {
+                    return Ok(true);
+                }
+                continue;
+            }
+            self.refreshes += 1;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn locate(&mut self, id: Id) -> Result<Location> {
@@ -415,9 +506,9 @@ impl UrlSource {
             let bytes = match self.lookup_pages.objects.get(&page) {
                 Some(bytes) => bytes.clone(),
                 None => {
-                    let Some(bytes) =
-                        self.fetch(&lookup_url(page), MAX_LOOKUP_BYTES, None, Class::Metadata)?
-                    else {
+                    let bytes =
+                        self.fetch(&lookup_url(page), MAX_LOOKUP_BYTES, None, Class::Metadata)?;
+                    let Some(bytes) = bytes else {
                         return Ok(None);
                     };
                     // Verify before caching the immutable page.
@@ -453,6 +544,97 @@ impl UrlSource {
         Err(invalid("lookup depth limit"))
     }
 
+    /// Read aligned pack blocks, reusing bytes across metadata and payload requests.
+    /// Metadata found incidentally is verified and persisted; content uses bounded RAM
+    /// backed by an anonymous temporary file, discarded at the end of the operation.
+    fn bulk_range(&mut self, pack: Id, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
+        let Some(&length) = self.pack_lengths.get(&pack) else {
+            return self.fetch(
+                &pack_url(pack, "pack"),
+                MAX_RANGE as usize,
+                Some((start, end - start)),
+                Class::Prefetch,
+            );
+        };
+        if end > length || start >= end || end - start > MAX_RANGE {
+            return Err(invalid("invalid bulk pack range"));
+        }
+        let mut out = Vec::with_capacity((end - start) as usize);
+        let mut at = start;
+        while at < end {
+            let block = at / BULK_BLOCK * BULK_BLOCK;
+            let position = self
+                .windows
+                .iter()
+                .position(|w| w.pack == pack && w.start == block);
+            let window = if let Some(position) = position {
+                self.windows.remove(position).unwrap()
+            } else if let Some(&(offset, n)) = self.spool.blocks.get(&(pack, block)) {
+                let mut bytes = vec![0; n];
+                self.spool
+                    .file
+                    .as_ref()
+                    .unwrap()
+                    .read_exact_at(&mut bytes, offset)?;
+                self.window_bytes += bytes.len();
+                PackWindow {
+                    pack,
+                    start: block,
+                    bytes,
+                }
+            } else {
+                let stop = length.min(block + BULK_BLOCK);
+                let Some(bytes) = self.fetch(
+                    &pack_url(pack, "pack"),
+                    BULK_BLOCK as usize,
+                    Some((block, stop - block)),
+                    Class::Prefetch,
+                )?
+                else {
+                    return Ok(None);
+                };
+                // An anonymous temporary file is removed even on process termination.
+                // It prevents path-order traversal from downloading evicted blocks again.
+                if self.spool.file.is_none() {
+                    self.spool.file = Some(tempfile::tempfile_in(&self.cache.root)?);
+                }
+                self.spool
+                    .file
+                    .as_ref()
+                    .unwrap()
+                    .write_all_at(&bytes, self.spool.length)?;
+                self.spool
+                    .blocks
+                    .insert((pack, block), (self.spool.length, bytes.len()));
+                self.spool.length += bytes.len() as u64;
+                // Pack indexes do not record object kinds. Decode only objects that
+                // verify as metadata; chunk bytes never enter the metadata database.
+                for (id, offset, n) in self.cache.pack_range(pack, block, stop)? {
+                    let offset = (offset - block) as usize;
+                    let b = &bytes[offset..offset + n as usize];
+                    if Object::decode(b, id).is_ok() {
+                        self.cache.import_object(id, b)?;
+                    }
+                }
+                self.window_bytes += bytes.len();
+                PackWindow {
+                    pack,
+                    start: block,
+                    bytes,
+                }
+            };
+            let offset = (at - block) as usize;
+            let n = ((end - at) as usize).min(window.bytes.len() - offset);
+            out.extend_from_slice(&window.bytes[offset..offset + n]);
+            at += n as u64;
+            self.windows.push_back(window);
+            while self.window_bytes > STASH_BYTES {
+                self.window_bytes -= self.windows.pop_front().unwrap().bytes.len();
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// Fetch `[start, end)` of `pack`; a prefetch stashes every indexed object inside.
     /// `None` if the pack has been removed.
     fn pack_range(
@@ -462,6 +644,9 @@ impl UrlSource {
         end: u64,
         class: Class,
     ) -> Result<Option<Vec<u8>>> {
+        if self.read_ahead {
+            return self.bulk_range(pack, start, end);
+        }
         let limit = MAX_RANGE.max(MAX_CHUNK.max(MAX_METADATA) as u64) as usize;
         let range = Some((start, end - start));
         let Some(bytes) = self.fetch(&pack_url(pack, "pack"), limit, range, class)? else {
@@ -568,6 +753,11 @@ impl UrlSource {
 
     /// Fetch uncached objects with known locations in coalesced ranges, stashing them.
     fn pack_prefetch(&mut self, ids: &[Id]) -> Result<()> {
+        if self.bulk {
+            // Demand-driven block reads already bring adjacent objects. Fetching all
+            // directory children now could evict payload before it is materialized.
+            return Ok(());
+        }
         let mut located = vec![];
         let mut budget = STASH_BYTES / 2;
         for (i, &id) in ids.iter().enumerate() {
@@ -609,6 +799,31 @@ impl UrlSource {
 }
 
 impl Source for UrlSource {
+    fn transfer_mode(&mut self, mode: TransferMode) -> Result<()> {
+        let enabled = mode != TransferMode::Selective;
+        self.read_ahead =
+            mode == TransferMode::FullContent && matches!(self.backend, Backend::Http { .. });
+        if enabled == self.bulk {
+            return Ok(());
+        }
+        self.bulk = enabled;
+        self.windows.clear();
+        self.window_bytes = 0;
+        self.spool = BulkSpool::default();
+        self.pack_lengths.clear();
+        if enabled {
+            self.refreshes = 0;
+            tracing::debug!(
+                "cold sync: compact indexes and {}-byte pack blocks",
+                BULK_BLOCK
+            );
+            if !self.refresh()? {
+                return Err(invalid("could not load bulk indexes"));
+            }
+        }
+        Ok(())
+    }
+
     fn pending(&mut self, id: Id) -> Result<()> {
         self.cache.pending(id)
     }

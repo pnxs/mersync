@@ -8,7 +8,7 @@ use mersync_store::{
     Root, atomic_write, bounded_read, ensure_dir, lock, open_nofollow, remove_if_present, sync_dir,
     sync_filesystem, unique, write_ref,
 };
-use mersync_transport::Source;
+use mersync_transport::{Source, TransferMode};
 pub use snapshot::{SyncResult, active_root, sync_snapshot};
 use std::{
     collections::BTreeMap,
@@ -649,24 +649,4 @@ fn check_layout(expected: &Path, actual: &Path, depth: usize) -> Result<()> {
         return Err(invalid("unexpected package payload"));
     }
     Ok(())
-}
-
-/// Count files recursively through directory pages without prefetching their objects.
-/// Reject excessive depth and count overflow.
-fn count_files(source: &mut dyn Source, id: Id, depth: usize) -> Result<u64> {
-    if depth > MAX_DEPTH {
-        return Err(invalid("tree depth limit"));
-    }
-    let mut d = Directory::open(source, id, false)?;
-    let mut n = 0u64;
-    while let Some(e) = d.next(source)? {
-        let add = match e.kind {
-            Kind::File => 1,
-            Kind::Directory => count_files(source, e.id, depth + 1)?,
-        };
-        n = n
-            .checked_add(add)
-            .ok_or_else(|| invalid("file count overflow"))?;
-    }
-    Ok(n)
 }

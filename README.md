@@ -71,6 +71,8 @@ Serve `v1/refs/lookup` and `v1/lookup/<prefix>/*.lix` using the supplied nginx c
 
 Publication rewrites only affected lookup paths. GC rebuilds locations and removes obsolete lookup pages; clients refresh and retry if a page or pack disappears during GC. Lookup pages add publisher disk space alongside compact pack indexes, trading that space for selective client downloads. A full-store scan may still load every leaf; the benefit is avoiding unrelated locations during partial access and incremental updates. Changes to the lookup root clear obsolete cached locations but preserve cached snapshot metadata.
 
+Cold HTTP clones load the compact `.idx` files once instead of walking thousands of `.lix` pages. During reconstruction they read aligned 8 MiB pack blocks shared across files, with a 64 MiB memory cache and an anonymous temporary disk buffer. The buffer prevents repeat downloads when filesystem and pack order differ; it is discarded on completion, error, or process exit. Allow temporary disk space up to the pack bytes fetched, in addition to the staged output. Metadata discovered inside blocks is verified and retained. Cold clones can fetch unused bytes in a needed block and load indexes for retained versions; incremental syncs and exports keep selective lookups and narrow ranges. Local `file://` sources use exact reads without the disk buffer. Existing stores need no republishing for this optimization.
+
 ## Complete snapshots
 
 ```console
