@@ -308,7 +308,8 @@ fn coalesced_ranges_prefetch_and_relocation_after_server_gc() {
     let chunks = chunk_leaves(&repo, big).len();
     {
         let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.iter().filter(|p| p.ends_with(".idx")).count(), 1);
+        assert_eq!(requests.iter().filter(|p| p.ends_with(".idx")).count(), 0);
+        assert!(requests.iter().any(|p| p.ends_with(".lix")));
         // The big file's chunks are contiguous in the pack: one range request.
         let ranges = requests.iter().filter(|p| p.contains(".pack#")).count();
         let metadata = http.metrics.objects_reused;
@@ -354,13 +355,87 @@ fn coalesced_ranges_prefetch_and_relocation_after_server_gc() {
     assert!(removed.objects > 0);
     assert!(repo.object(a).is_err());
     let mut http = UrlSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
-    let stale = http.cache.known_indexes().unwrap();
-    assert!(!stale.is_subset(&repo.index_list().unwrap()));
+    let stale = http.cache.metadata_refs("lookup").unwrap();
+    let (_, current) = mersync_store::parse_lookup_ref(
+        &fs::read(repo.root.join(mersync_store::LOOKUP_REF)).unwrap(),
+    )
+    .unwrap();
+    assert_ne!(stale, vec![current]);
     sync_snapshot(&mut http, c, &state, &out).unwrap();
     assert_eq!(active_root(&out).unwrap(), Some(c));
     assert_eq!(fs::read(out.join("big")).unwrap(), edited);
-    assert_eq!(
-        http.cache.known_indexes().unwrap(),
-        repo.index_list().unwrap()
+    assert_eq!(http.cache.metadata_refs("lookup").unwrap(), vec![current]);
+}
+
+/// A cold lookup must transfer bounded pages, independent of the full index size.
+#[test]
+fn selective_lookup_avoids_unrelated_indexes_and_survives_legacy_servers() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Store::new(t.path().join("repo")).unwrap();
+    let guard = repo.writer_lock().unwrap();
+    let batch = repo.publication_batch().unwrap();
+    let mut wanted = None;
+    for n in 0..12000u64 {
+        let bytes = n.to_be_bytes();
+        let id = batch.put_data(&bytes).unwrap();
+        if n == 123 {
+            wanted = Some((id, bytes));
+        }
+    }
+    batch.flush_publication().unwrap();
+    drop(guard);
+    let (id, bytes) = wanted.unwrap();
+    let server = Server::new(repo.root.clone(), None, None);
+    let state = t.path().join("state");
+    let mut http = UrlSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
+    assert_eq!(http.data(id, 8).unwrap(), bytes);
+    assert!(
+        http.metrics.metadata_bytes < 32 * 1024,
+        "{} metadata bytes",
+        http.metrics.metadata_bytes
     );
+    {
+        let requests = server.requests.lock().unwrap();
+        assert!(requests.len() <= 5, "{requests:?}");
+        assert!(requests.iter().any(|p| p.ends_with("refs/lookup")));
+        assert!(
+            !requests
+                .iter()
+                .any(|p| p.ends_with(".idx") || p.ends_with("refs/indexes"))
+        );
+    }
+    // Location caches persist: another process needs only the pack range.
+    let mut warm = UrlSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
+    assert_eq!(warm.data(id, 8).unwrap(), bytes);
+    assert_eq!(warm.metrics.metadata_bytes, 0);
+    assert_eq!(warm.metrics.requests, 1);
+    // Old stores remain readable through the original whole-index fallback.
+    let reference = fs::read(repo.root.join(mersync_store::LOOKUP_REF)).unwrap();
+    fs::remove_file(repo.root.join(mersync_store::LOOKUP_REF)).unwrap();
+    let mut legacy = UrlSource::new(
+        &server.url,
+        Store::metadata(t.path().join("legacy")).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(legacy.data(id, 8).unwrap(), bytes);
+    assert!(legacy.metrics.metadata_bytes > 500_000);
+    assert!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.ends_with(".idx"))
+    );
+    // Advertised malformed lookup metadata is never silently bypassed.
+    fs::write(repo.root.join(mersync_store::LOOKUP_REF), b"bad").unwrap();
+    let mut corrupt = UrlSource::new(
+        &server.url,
+        Store::metadata(t.path().join("corrupt")).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert!(corrupt.data(id, 8).is_err());
+    fs::write(repo.root.join(mersync_store::LOOKUP_REF), reference).unwrap();
 }

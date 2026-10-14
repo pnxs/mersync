@@ -727,3 +727,23 @@ fn verbose_diff_weights_transfer_by_chunk_lengths() {
     );
     assert!(text.contains("Estimated content download: 1 B"));
 }
+
+#[test]
+fn reindex_upgrades_existing_store_without_changing_versions() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    fs::create_dir(cwd.join("source")).unwrap();
+    fs::write(cwd.join("source/file"), b"hello").unwrap();
+    let snapshot = json(cwd, &["publish", "source", "repo", "--name", "v1"])["root"].clone();
+    let refs = json(cwd, &["store", "refs", "repo"]);
+    fs::remove_file(cwd.join("repo/v2/refs/lookup")).unwrap();
+    let root = json(cwd, &["store", "reindex", "repo"])["lookup"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(cwd.join(format!("repo/v2/lookup/{root}.lix")).is_file());
+    assert_eq!(json(cwd, &["store", "status", "repo"])["latest"], snapshot);
+    assert_eq!(json(cwd, &["store", "refs", "repo"]), refs);
+    mersync(cwd, &["clone", &file_url(&cwd.join("repo")), "copy"]);
+    assert_eq!(fs::read(cwd.join("copy/file")).unwrap(), b"hello");
+}

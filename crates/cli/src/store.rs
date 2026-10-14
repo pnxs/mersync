@@ -5,6 +5,8 @@ use clap::Subcommand;
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Build selective HTTP lookup pages for an existing store.
+    Reindex { store: PathBuf },
     /// List named refs and their creation dates.
     Refs { store: PathBuf },
     /// Create a named version, protecting its snapshot from cleanup.
@@ -67,7 +69,8 @@ pub fn gc(store: &Store, apply: bool, out: &Output) -> Result<()> {
 
 pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
     let path = match &command {
-        Command::Refs { store }
+        Command::Reindex { store }
+        | Command::Refs { store }
         | Command::Tag { store, .. }
         | Command::Untag { store, .. }
         | Command::Status { store }
@@ -91,6 +94,12 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
     retained.dedup();
     let refs = store.named_refs()?;
     match command {
+        Command::Reindex { .. } => {
+            let root = store.rebuild_lookup()?;
+            out.emit(json!({"lookup": root}), || {
+                format!("Built selective lookup {root}.\n")
+            })
+        }
         Command::Refs { .. } => out.emit(json!({"refs": refs}), || {
             if refs.is_empty() {
                 return "No named refs.\n".into();

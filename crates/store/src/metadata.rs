@@ -52,12 +52,12 @@ impl Store {
         sync_dir(&s.root)?;
         Ok(s)
     }
-    
+
     /// Return whether this store uses the client metadata-cache backend.
     pub fn is_metadata(&self) -> bool {
         self.db.is_some()
     }
-    
+
     /// Serialize writers and GC. On a store this also brings the derived pack lookup
     /// table up to date, which is only safe while no other writer runs.
     pub fn writer_lock(&self) -> Result<File> {
@@ -69,7 +69,7 @@ impl Store {
         ensure_dir(&self.root)?;
         lock_file(&self.root.join("metadata.lock"))
     }
-    
+
     /// Lock the metadata database connection, failing for another backend or a poisoned lock.
     fn connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.db
@@ -78,7 +78,7 @@ impl Store {
             .lock()
             .map_err(|_| invalid("metadata database lock poisoned"))
     }
-    
+
     /// Read cached metadata bytes, failing if the object is absent or exceeds `limit`.
     /// Digest and encoding verification are left to the caller.
     pub(super) fn db_read(&self, id: Id, limit: usize) -> Result<Vec<u8>> {
@@ -147,6 +147,21 @@ impl Store {
             .query_map([], |r| r.get::<_, Vec<u8>>(0))
             .map_err(sql)?;
         rows.map(|r| blob_id(r.map_err(sql)?)).collect()
+    }
+    /// Switch lookup generations atomically, dropping obsolete cached locations.
+    /// Immutable metadata objects remain useful across generations.
+    pub fn use_lookup_root(&self, root: Option<Id>) -> Result<()> {
+        if self.metadata_refs("lookup")? == root.into_iter().collect::<Vec<_>>() {
+            return Ok(());
+        }
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql)?;
+        tx.execute_batch("DELETE FROM pack_objects; DELETE FROM pack_indexes; DELETE FROM refs WHERE kind='lookup';").map_err(sql)?;
+        if let Some(id) = root {
+            tx.execute("INSERT INTO refs VALUES ('lookup', ?1)", params![&id.0[..]])
+                .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)
     }
     /// Cache a validated index of a v2 source.
     pub fn add_index(&self, name: Id, index: &PackIndex) -> Result<()> {

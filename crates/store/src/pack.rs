@@ -3,6 +3,8 @@
 //! ```text
 //! v2/refs/latest            snapshot root hash + LF
 //! v2/refs/indexes           live index IDs, one lowercase hash + LF each, sorted
+//! v2/refs/lookup            legacy-list generation and selective lookup root
+//! v2/lookup/<hash>.lix      bounded hash-routed location page
 //! v2/packs/<pack>.pack      concatenated object bytes; <pack> hashes the whole pack
 //! v2/packs/<index>.idx      object locations in one or more packs (see `encode_index`)
 //! private/index.db          publisher lookup table, rebuilt from the idx files
@@ -11,8 +13,8 @@
 //! A publication appends new objects to one temporary pack, then makes the pack, an
 //! index covering it, the index list and finally the refs durable in that order.
 //! Small indexes are merged as they accumulate (pack bytes are never copied for
-//! this), so clients load few index files. Readers locate an object through an index
-//! and fetch its byte range; GC rewrites packs that contain dead objects.
+//! this), preserving compatibility with older clients. New readers locate an object
+//! through bounded lookup pages and fetch its byte range; GC rewrites dead packs.
 use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -348,7 +350,7 @@ impl Index {
         Ok(())
     }
     /// Up to `limit` locations with IDs above `after`, in ID order.
-    fn page(&self, after: Option<Id>, limit: usize) -> Result<Vec<(Id, Location)>> {
+    pub(super) fn page(&self, after: Option<Id>, limit: usize) -> Result<Vec<(Id, Location)>> {
         let after = after.map_or(vec![], |id| id.0.to_vec());
         self.query(
             "SELECT id, pack, offset, length FROM objects WHERE id > ?1 ORDER BY id LIMIT ?2",
@@ -494,7 +496,7 @@ impl Store {
     ///
     /// # Panics
     /// Panics if this store is not a published pack store.
-    fn pack_index(&self) -> &Index {
+    pub(super) fn pack_index(&self) -> &Index {
         self.packs.as_ref().expect("v2 store")
     }
     /// Return the shared publication-batch writer slot, if batching is enabled.
@@ -624,6 +626,7 @@ impl Store {
         if w.entries.is_empty() {
             return Ok(());
         }
+        let lookup = self.ensure_lookup()?;
         let mut index = self.install_pack(w)?;
         let entries = index.entries.clone();
         // Only the new index's tier can reach the merge threshold; merging may cascade.
@@ -664,6 +667,7 @@ impl Store {
         atomic_write(&self.root.join(INDEX_LIST), &encode_list(&list))?;
         self.pack_index()
             .update(&entries, &merged, &[(name, index.entries.len() as u64)])?;
+        self.extend_lookup(lookup, &entries)?;
         // Readers holding the old list reload it when a merged index disappears.
         for old in &merged {
             remove_if_present(&pack_path(&self.root, *old, "idx"))?;
@@ -813,6 +817,8 @@ impl Store {
             atomic_write(&self.root.join(INDEX_LIST), &encode_list(&names))?;
             index.update(&[], &list, &counts)?;
         }
+        let lookup = self.rebuild_lookup()?;
+        self.prune_lookup(lookup)?;
         // Delete packs and indexes nothing references any more.
         let packs: BTreeSet<Id> = index.packs()?.into_iter().collect();
         let names = read_list(&self.root)?;

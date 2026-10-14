@@ -6,8 +6,12 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+mod lookup;
 mod metadata;
 mod pack;
+pub use lookup::{
+    LOOKUP_REF, LookupNode, MAX_LOOKUP_BYTES, lookup_id, lookup_url, parse_lookup_ref,
+};
 mod refs;
 pub use pack::{
     INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, PackIndex, encode_index, index_id,
@@ -396,6 +400,7 @@ impl Store {
     /// Flush pending objects, retain `id`, and atomically publish it as the latest root.
     pub fn publish_ref(&self, id: Id) -> Result<()> {
         self.retain(id)?;
+        self.ensure_lookup()?;
         write_ref(&self.refs().join("latest"), id)
     }
 

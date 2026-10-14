@@ -212,6 +212,8 @@ pub struct UrlSource {
     backend: Backend,
     refreshes: u32,
     stash: Stash,
+    lookup_root: Option<Id>,
+    lookup_pages: Stash,
     pub cache: Store,
     pub metrics: Metrics,
 }
@@ -229,6 +231,8 @@ impl UrlSource {
             backend: Backend::open(url, allow_http)?,
             refreshes: 0,
             stash: Stash::default(),
+            lookup_root: None,
+            lookup_pages: Stash::default(),
             cache,
             metrics: Metrics::default(),
         })
@@ -404,6 +408,18 @@ impl UrlSource {
 
     fn refresh(&mut self) -> Result<bool> {
         while self.refreshes < MAX_REFRESHES {
+            if let Some(bytes) =
+                self.fetch(mersync_store::LOOKUP_REF, 130, None, Class::Metadata)?
+            {
+                self.refreshes += 1;
+                let (_, root) = mersync_store::parse_lookup_ref(&bytes)?;
+                self.cache.use_lookup_root(Some(root))?;
+                self.lookup_root = Some(root);
+                return Ok(true);
+            }
+            // Servers without the optional lookup tree retain the original protocol.
+            self.lookup_root = None;
+            self.cache.use_lookup_root(None)?;
             let list = self.get(INDEX_LIST, MAX_INDEX_LIST_BYTES, Class::Metadata)?;
             if self.load_indexes(&list)? {
                 return Ok(true);
@@ -423,13 +439,64 @@ impl UrlSource {
                 );
                 return Ok(loc);
             }
-            tracing::debug!("object {id} is not in the cached indexes; reloading the list");
+            if let Some(root) = self.lookup_root {
+                if let Some(loc) = self.lookup_location(root, id)? {
+                    return Ok(loc);
+                }
+            }
+            tracing::debug!("object {id} is not in the cached locations; refreshing lookup refs");
             if !self.refresh()? {
                 return Err(invalid(format!(
                     "unavailable object: {id} (not in any listed pack)"
                 )));
             }
         }
+    }
+
+    /// Walk only the radix path selected by the object hash. No legacy index list
+    /// or unrelated leaf is fetched. A removed page triggers root refresh/retry.
+    fn lookup_location(&mut self, mut page: Id, wanted: Id) -> Result<Option<Location>> {
+        use mersync_store::{LookupNode, MAX_LOOKUP_BYTES, PackIndex, lookup_url};
+        for depth in 0..=64 {
+            let bytes = match self.lookup_pages.objects.get(&page) {
+                Some(bytes) => bytes.clone(),
+                None => {
+                    let Some(bytes) =
+                        self.fetch(&lookup_url(page), MAX_LOOKUP_BYTES, None, Class::Metadata)?
+                    else {
+                        return Ok(None);
+                    };
+                    // Verify before caching the immutable page.
+                    LookupNode::decode(&bytes, page)?;
+                    self.lookup_pages.insert(page, bytes.clone());
+                    bytes
+                }
+            };
+            match LookupNode::decode(&bytes, page)? {
+                LookupNode::Leaf(entries) => {
+                    let loc = entries
+                        .binary_search_by_key(&wanted, |(id, _)| *id)
+                        .ok()
+                        .map(|i| entries[i].1);
+                    self.cache.add_index(
+                        page,
+                        &PackIndex {
+                            entries,
+                            packs: Default::default(),
+                        },
+                    )?;
+                    return Ok(loc);
+                }
+                LookupNode::Branch(children) if depth < 64 => {
+                    let Some(next) = children[LookupNode::slot(wanted, depth)] else {
+                        return Ok(None);
+                    };
+                    page = next;
+                }
+                _ => return Err(invalid("lookup depth limit")),
+            }
+        }
+        Err(invalid("lookup depth limit"))
     }
 
     /// Fetch `[start, end)` of `pack`; a prefetch stashes every indexed object inside.
@@ -651,7 +718,7 @@ impl Source for UrlSource {
             tracing::debug!(%e, "prefetch failed");
         }
     }
-    
+
     fn latest(&mut self) -> Result<Id> {
         parse_ref(&self.get("v2/refs/latest", 65, Class::Metadata)?)
     }
@@ -749,9 +816,10 @@ mod tests {
         );
         // Adjacent objects are read as one range.
         assert_eq!(source.metrics.chunk_bytes - before, 5010);
+        assert_eq!(source.cache.known_indexes().unwrap().len(), 1);
         assert_eq!(
-            source.cache.known_indexes().unwrap(),
-            store.index_list().unwrap()
+            source.cache.metadata_refs("lookup").unwrap(),
+            vec![source.lookup_root.unwrap()]
         );
         assert!(source.data_many(&[(chunks[0].0, 999)]).is_err());
         assert!(source.data(Id([3; 32]), 5).is_err());

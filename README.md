@@ -32,13 +32,27 @@ Published snapshot 94e7162f467b3eba6cd13726c7b0b84ab18caf2ec6bcf68f7bd777d1bb127
 
 The printed hash is the snapshot root. Files must stay unchanged during scanning; use a filesystem snapshot or quiesce writers. Source and store must not overlap. Symlinks, special files and non-UTF-8 names are rejected. Executable bits and empty directories are preserved; add `--timestamps` to preserve mtime. `--max-depth N` keeps separate directory nodes only down to depth N (the root is 0): a directory at that depth lists its whole subtree, so trees with many small directories need fewer objects and lookups per change. Directory listings and chunk lists use content-defined page boundaries, so adding or removing a file, or inserting bytes into a file, only rewrites nearby pages. Chunk parameters can be set with `--min-chunk`, `--max-chunk`, and `--mask-bits`.
 
-The store keeps objects in immutable packs that clients fetch with HTTP Range requests, so publishing needs a few fsyncs per run and clients need few requests. Before reusing an object that already exists in the store, `publish` reads it back and compares it (`--verify-existing full`, the default). `--verify-existing fast` only compares the stored length. It is faster for republishing but cannot detect same-length corruption in the store.
+The store keeps objects in immutable packs that clients fetch with HTTP Range requests, so clients fetch selected ranges instead of whole packs. Before reusing an object that already exists in the store, `publish` reads it back and compares it (`--verify-existing full`, the default). `--verify-existing fast` only compares the stored length. It is faster for republishing but cannot detect same-length corruption in the store.
 
 Source hardlinks are preserved automatically, including links across directories. Publication identifies files sharing a device/inode within the source tree and records the lexicographically smallest root-relative member path as their group anchor. Inode numbers are not stored in the snapshot. Identical independent files remain independent, and links to paths outside the source tree are not recreated.
 
 A snapshot's flag records whether it contains hardlink groups, so clients skip group checks for trees without links.
 
-Expose `repo/v2/` with nginx, Apache, or another static server that supports byte-range requests. See [docs/nginx.conf](docs/nginx.conf) for a local nginx configuration. Allow public access only to `v2/packs/`, `v2/refs/latest` and `v2/refs/indexes`, plus `v2/refs/names/` for named versions, and keep `private/` inaccessible. No application server or `serve` command is needed.
+Expose `repo/v2/` with nginx, Apache, or another static server that supports byte-range requests. See [docs/nginx.conf](docs/nginx.conf) for a local nginx configuration. Allow public access only to `v2/packs/`, `v2/refs/latest`, `v2/refs/indexes`, `v2/refs/lookup`, and `v2/lookup/`, plus `v2/refs/names/` for named versions, and keep `private/` inaccessible. No application server or `serve` command is needed.
+
+### Selective index loading
+
+New publications maintain a hash-routed lookup tree. On a cache miss the client reads the 130-byte `v2/refs/lookup` pointer, follows only the routing pages for the object's hash, then fetches the matching leaf. Routing pages are 529 bytes; leaves contain at most 256 locations (19,457 bytes). No complete `.idx` files or index list are needed on this path. Leaf locations persist in the client SQLite cache; routing pages use a bounded in-memory cache. Packs remain range-readable and are capped at 1 GiB or 1,048,576 objects.
+
+Upgrade an existing store without republishing its data:
+
+```console
+$ mersync store reindex ./repo
+```
+
+Serve `v2/refs/lookup` and `v2/lookup/*.lix` using the updated nginx configuration. Publishing also upgrades existing stores automatically. Old servers that return 404 for the lookup pointer use the original whole-index fallback; old clients can still use the retained `.idx` files. An advertised malformed lookup is an error, not a reason to fall back.
+
+Publication rewrites only affected lookup paths. GC rebuilds locations and removes obsolete lookup pages; clients refresh and retry if a page or pack disappears during GC. Lookup pages add publisher disk space alongside legacy indexes, trading that space for selective client downloads. A full-store scan may still load every leaf; the benefit is avoiding unrelated locations during partial access and incremental updates. Changes to the lookup root clear obsolete cached locations but preserve cached snapshot metadata.
 
 ## Complete snapshots
 
