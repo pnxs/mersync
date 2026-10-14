@@ -1,0 +1,3 @@
+# Publisher-only state. Apache 2.4 must allow AuthConfig overrides here.
+# Servers that ignore .htaccess need an explicit /private/ access restriction.
+Require all denied

@@ -220,6 +220,17 @@ impl Store {
             )));
         }
         ensure_dir(&root.join("private/tmp"))?;
+        // Install Apache's directory-level deny rule on new and existing stores.
+        // Preserve administrator configuration, but never follow a symlink here.
+        let access = root.join("private/.htaccess");
+        match fs::symlink_metadata(&access) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(invalid("private/.htaccess is not a regular file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                atomic_write(&access, include_bytes!("private.htaccess"))?;
+            }
+            Err(e) => return Err(e.into()),
+        }
         ensure_dir(&root.join("v2/packs"))?;
         ensure_dir(&root.join("v2/refs"))?;
         let list = root.join(INDEX_LIST);
@@ -467,6 +478,40 @@ pub fn parse_ref(b: &[u8]) -> Result<Id> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_access_file_is_installed_preserved_and_restored() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path()).unwrap();
+        let access = t.path().join("private/.htaccess");
+        assert_eq!(
+            fs::read(&access).unwrap(),
+            include_bytes!("private.htaccess")
+        );
+        assert!(
+            fs::read_to_string(&access)
+                .unwrap()
+                .contains("Require all denied")
+        );
+        fs::write(&access, b"# Custom policy\nRequire all denied\n").unwrap();
+        Store::open(t.path()).unwrap();
+        assert_eq!(
+            fs::read(&access).unwrap(),
+            b"# Custom policy\nRequire all denied\n"
+        );
+        fs::remove_file(&access).unwrap();
+        Store::open(t.path()).unwrap();
+        assert_eq!(
+            fs::read(&access).unwrap(),
+            include_bytes!("private.htaccess")
+        );
+        // Reject symlinks without changing their targets.
+        fs::remove_file(&access).unwrap();
+        let target = t.path().join("custom");
+        fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &access).unwrap();
+        assert!(Store::open(&s.root).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"untouched");
+    }
     /// Return the path of a published pack in a test store.
     fn root_pack(s: &Store, pack: Id) -> PathBuf {
         s.root.join(pack_url(pack, "pack"))

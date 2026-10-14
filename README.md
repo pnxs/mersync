@@ -40,6 +40,8 @@ A snapshot's flag records whether it contains hardlink groups, so clients skip g
 
 Expose `repo/v2/` with nginx, Apache, or another static server that supports byte-range requests. See [docs/nginx.conf](docs/nginx.conf) for a local nginx configuration. Allow public access only to `v2/packs/`, `v2/refs/latest`, `v2/refs/indexes`, `v2/refs/lookup`, and `v2/lookup/`, plus `v2/refs/names/` for named versions, and keep `private/` inaccessible. No application server or `serve` command is needed.
 
+Opening or creating a store installs `private/.htaccess` with `Require all denied` if the file is missing. Existing administrator files are preserved. Apache 2.4 honors this only when authorization overrides are enabled for that directory (`AllowOverride AuthConfig`, `AllowOverride All`, or an appropriate `AllowOverrideList`); see [Apache's override documentation](https://httpd.apache.org/docs/current/en/mod/overrides.html). This file is not a universal HTTP access control: nginx and other servers that ignore `.htaccess` still need server-side restrictions. The nginx example explicitly denies `/private/`.
+
 ### Selective index loading
 
 New publications maintain a hash-routed lookup tree. On a cache miss the client reads the 130-byte `v2/refs/lookup` pointer, follows only the routing pages for the object's hash, then fetches the matching leaf. Routing pages are 529 bytes; leaves contain at most 256 locations (19,457 bytes). No complete `.idx` files or index list are needed on this path. Leaf locations persist in the client SQLite cache; routing pages use a bounded in-memory cache. Packs remain range-readable and are capped at 1 GiB or 1,048,576 objects.
