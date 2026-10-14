@@ -217,6 +217,13 @@ pub struct UrlSource {
 }
 
 impl UrlSource {
+    /// Resolve a public named reference once; callers pin the returned snapshot.
+    pub fn named_target(&mut self, name: &str) -> Result<Id> {
+        mersync_store::validate_ref_name(name)?;
+        let bytes = self.get(&format!("v2/refs/names/{name}"), 4096, Class::Metadata)?;
+        Ok(mersync_store::NamedRef::decode(name, &bytes)?.snapshot)
+    }
+
     pub fn new(url: &str, cache: Store, allow_http: bool) -> Result<Self> {
         Ok(Self {
             backend: Backend::open(url, allow_http)?,

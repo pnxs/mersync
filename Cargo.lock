@@ -789,9 +789,11 @@ name = "mersync-store"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "humantime",
  "libc",
  "mersync-core",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",

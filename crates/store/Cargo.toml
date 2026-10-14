@@ -11,6 +11,8 @@ tracing.workspace = true
 blake3.workspace = true
 libc = "0.2"
 serde_json.workspace = true
+serde.workspace = true
+humantime.workspace = true
 rusqlite = { version = "0.37", features = ["bundled"] }
 
 [dev-dependencies]

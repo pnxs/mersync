@@ -8,10 +8,12 @@ use std::{
 };
 mod metadata;
 mod pack;
+mod refs;
 pub use pack::{
     INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, PackIndex, encode_index, index_id,
     pack_url, parse_index, parse_list,
 };
+pub use refs::{NamedRef, validate_ref_name};
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Generate a temporary-name suffix from the process ID, timestamp, and process-local counter.
@@ -192,6 +194,18 @@ pub struct Store {
 }
 
 impl Store {
+    /// Open an existing published store, rejecting typos rather than creating one.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        if !root.join(INDEX_LIST).is_file() {
+            return Err(invalid(format!(
+                "not a published store: {}",
+                root.display()
+            )));
+        }
+        Self::new(root)
+    }
+
     /// Open or create a published pack store.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
@@ -352,6 +366,25 @@ impl Store {
         }
         self.flush_publication()?;
         write_ref(&self.root.join("private/retained").join(id.to_string()), id)
+    }
+
+    /// Release a retained snapshot. The caller must hold the writer lock.
+    /// The latest snapshot cannot be released; its content is always protected.
+    pub fn forget(&self, id: Id) -> Result<bool> {
+        if self.is_metadata() {
+            return Err(invalid(
+                "cannot forget published snapshots in a metadata cache",
+            ));
+        }
+        if self.has_latest() && self.latest()? == id {
+            return Err(invalid("cannot forget the latest snapshot"));
+        }
+        let path = self.root.join("private/retained").join(id.to_string());
+        let removed = remove_if_present(&path)?;
+        if removed {
+            sync_dir(path.parent().unwrap())?;
+        }
+        Ok(removed)
     }
 
     /// Make `id` the only snapshot a metadata cache keeps for `root`; the previous one

@@ -307,6 +307,7 @@ fn http_sync_discovers_the_directory_from_subdirectories() {
         .as_str()
         .unwrap()
         .to_owned();
+    mersync(cwd, &["store", "tag", "repo", "release-1"]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
@@ -363,7 +364,7 @@ fn http_sync_discovers_the_directory_from_subdirectories() {
     let empty = json(&output, &["status"]);
     assert!(empty["active"].is_null());
     assert_eq!(empty["url"], url.as_str());
-    let first = mersync(&output, &["sync"]);
+    let first = mersync(&output, &["sync", "--target", "release-1"]);
     let second = json(&output.join("sub"), &["sync"]);
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
@@ -394,4 +395,206 @@ fn http_sync_discovers_the_directory_from_subdirectories() {
     );
     assert!(fails(&output.join("nested"), &["sync"]).contains("no store configured"));
     assert!(fails(&src, &["status"]).contains("not inside a mersync directory"));
+}
+
+#[test]
+fn manage_store_retention_and_cleanup() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    assert!(fails(cwd, &["store", "status", "missing"]).contains("not a published store"));
+    assert!(!cwd.join("missing").exists());
+    fs::create_dir(cwd.join("source")).unwrap();
+    fs::write(cwd.join("source/file"), b"old content").unwrap();
+    let a = json(cwd, &["publish", "source", "repo"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(cwd.join("source/file"), b"new content").unwrap();
+    let b = json(cwd, &["publish", "source", "repo"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let status = json(cwd, &["store", "status", "repo"]);
+    assert_eq!(status["latest"], b);
+    assert_eq!(status["retained"], 2);
+    assert!(status["objects"].as_u64().unwrap() > 0);
+    assert!(status["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(status["pending"], false);
+    let versions = json(cwd, &["store", "versions", "repo"]);
+    assert_eq!(versions["versions"].as_array().unwrap().len(), 2);
+    assert_eq!(versions["versions"][0]["snapshot"], b);
+    assert_eq!(
+        versions["versions"][0]["root"],
+        json(cwd, &["inspect", "repo", &b])["root"]
+    );
+    assert!(fails(cwd, &["store", "forget", "repo", &b, "--apply"]).contains("latest"));
+    assert_eq!(json(cwd, &["store", "forget", "repo", &a])["dry_run"], true);
+    assert_eq!(json(cwd, &["store", "gc", "repo"])["objects"], 0);
+    mersync(cwd, &["store", "forget", "repo", &a, "--apply"]);
+    assert!(
+        json(cwd, &["store", "gc", "repo"])["objects"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    // A released snapshot can be protected again before collection.
+    mersync(cwd, &["store", "retain", "repo", &a]);
+    assert_eq!(json(cwd, &["store", "gc", "repo"])["objects"], 0);
+    mersync(cwd, &["store", "forget", "repo", &a, "--apply"]);
+    mersync(cwd, &["store", "gc", "repo", "--apply"]);
+    assert!(fails(cwd, &["store", "retain", "repo", &a]).contains("missing object"));
+    assert_eq!(json(cwd, &["store", "status", "repo"])["retained"], 1);
+    assert_eq!(json(cwd, &["store", "gc", "repo"])["objects"], 0);
+    mersync(cwd, &["clone", &file_url(&cwd.join("repo")), "copy"]);
+    assert_eq!(fs::read(cwd.join("copy/file")).unwrap(), b"new content");
+    assert!(mersync(cwd, &["store", "versions", "repo"]).contains("(latest)"));
+    assert!(mersync(cwd, &["--quiet", "store", "status", "repo"]).is_empty());
+}
+
+#[test]
+fn store_management_empty_pending_and_locked() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    let store = mersync_store::Store::new(cwd.join("repo")).unwrap();
+    assert_eq!(json(cwd, &["store", "status", "repo"])["objects"], 0);
+    assert_eq!(
+        json(cwd, &["store", "status", "repo"])["latest"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        json(cwd, &["store", "versions", "repo"])["versions"],
+        serde_json::json!([])
+    );
+    let guard = store.writer_lock().unwrap();
+    assert!(fails(cwd, &["store", "status", "repo"]).contains("lock busy"));
+    drop(guard);
+    store.pending(mersync_core::Id([1; 32])).unwrap();
+    assert_eq!(json(cwd, &["store", "status", "repo"])["pending"], true);
+    assert!(fails(cwd, &["store", "gc", "repo", "--apply"]).contains("unfinished"));
+}
+
+#[test]
+fn named_versions_dates_targets_and_gc() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    fs::create_dir(cwd.join("source")).unwrap();
+    fs::write(cwd.join("source/file"), b"release one").unwrap();
+    let a = json(cwd, &["publish", "source", "repo", "--name", "v1.0"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let refs = json(cwd, &["store", "refs", "repo"]);
+    let first = &refs["refs"][0];
+    assert_eq!(first["name"], "v1.0");
+    assert_eq!(first["snapshot"], a);
+    let created = first["created_at"].as_str().unwrap();
+    assert!(created.ends_with('Z'));
+    assert!(humantime::parse_rfc3339(created).is_ok());
+    fs::write(cwd.join("source/file"), b"release two").unwrap();
+    // Duplicate or unsafe names fail before changing latest.
+    for name in ["v1.0", "../escape", "latest", "indexes", "a/b", &a] {
+        fails(cwd, &["publish", "source", "repo", "--name", name]);
+        assert_eq!(json(cwd, &["store", "status", "repo"])["latest"], a);
+    }
+    let b = json(cwd, &["publish", "source", "repo", "--name", "v2.0"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        json(cwd, &["store", "tag", "repo", "stable", "--target", "v1.0"])["snapshot"],
+        a
+    );
+    assert_eq!(json(cwd, &["store", "status", "repo"])["named_refs"], 3);
+    let versions = json(cwd, &["store", "versions", "repo"]);
+    assert_eq!(versions["versions"][0]["refs"][0]["name"], "v2.0");
+    mersync(cwd, &["store", "forget", "repo", &a, "--apply"]);
+    assert_eq!(json(cwd, &["store", "gc", "repo"])["objects"], 0);
+    mersync(cwd, &["store", "gc", "repo", "--apply"]);
+    let url = file_url(&cwd.join("repo"));
+    mersync(cwd, &["clone", &url, "copy", "--target", "v1.0"]);
+    assert_eq!(fs::read(cwd.join("copy/file")).unwrap(), b"release one");
+    mersync(&cwd.join("copy"), &["sync", "--target", "v2.0"]);
+    assert_eq!(fs::read(cwd.join("copy/file")).unwrap(), b"release two");
+    mersync(
+        &cwd.join("copy"),
+        &["export", "--from", &b, "--target", "stable", "../package"],
+    );
+    assert_eq!(
+        fs::read(cwd.join("package/files/file")).unwrap(),
+        b"release one"
+    );
+    assert_eq!(
+        json(cwd, &["store", "untag", "repo", "v1.0"])["dry_run"],
+        true
+    );
+    assert_eq!(
+        json(cwd, &["store", "refs", "repo"])["refs"][1]["created_at"],
+        created
+    );
+    mersync(cwd, &["store", "untag", "repo", "v1.0", "--apply"]);
+    assert_eq!(json(cwd, &["store", "gc", "repo"])["objects"], 0);
+    mersync(cwd, &["store", "untag", "repo", "stable", "--apply"]);
+    assert!(
+        json(cwd, &["store", "gc", "repo"])["objects"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    // Malformed refs must stop cleanup rather than lose their protection silently.
+    fs::write(cwd.join("repo/v2/refs/names/broken"), b"{}").unwrap();
+    fails(cwd, &["store", "gc", "repo", "--apply"]);
+    fs::remove_file(cwd.join("repo/v2/refs/names/broken")).unwrap();
+    mersync(cwd, &["store", "gc", "repo", "--apply"]);
+    assert_eq!(json(cwd, &["store", "status", "repo"])["latest"], b);
+}
+
+
+#[test]
+fn store_tag_accepts_a_positional_version() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    fs::create_dir(cwd.join("source")).unwrap();
+    fs::write(cwd.join("source/file"), b"first").unwrap();
+    let old = json(cwd, &["publish", "source", "repo"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(cwd.join("source/file"), b"second").unwrap();
+    let latest = json(cwd, &["publish", "source", "repo"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (name, version) in [("release-1", old.as_str()), ("alias", "release-1")] {
+        assert_eq!(
+            json(cwd, &["store", "tag", "repo", name, version])["snapshot"],
+            old
+        );
+    }
+    assert_eq!(
+        json(cwd, &["store", "tag", "repo", "current"])["snapshot"],
+        latest
+    );
+    assert_eq!(
+        json(cwd, &["store", "tag", "repo", "legacy", "--target", &old])["snapshot"],
+        old
+    );
+    assert!(
+        fails(
+            cwd,
+            &[
+                "store",
+                "tag",
+                "repo",
+                "ambiguous",
+                &old,
+                "--target",
+                "latest"
+            ]
+        )
+        .contains("cannot be used with")
+    );
+    fails(cwd, &["store", "tag", "repo", "invalid", "missing-version"]);
+    let refs = json(cwd, &["store", "refs", "repo"]);
+    assert_eq!(refs["refs"].as_array().unwrap().len(), 4);
+    assert_eq!(json(cwd, &["store", "status", "repo"])["latest"], latest);
 }

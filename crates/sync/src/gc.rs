@@ -33,6 +33,21 @@ pub struct GcResult {
     pub bytes: u64,
     pub dry_run: bool,
 }
+/// Check that snapshot metadata is valid and all referenced content exists.
+/// The caller holds the writer lock. Chunk payload digests are not checked.
+pub fn check_snapshot(store: &Store, id: Id) -> Result<()> {
+    if !matches!(store.object(id)?, Object::Snapshot { .. }) {
+        return Err(invalid("expected Snapshot"));
+    }
+    let marks = store
+        .root
+        .join("private/tmp")
+        .join(format!("check-{}", unique()));
+    ensure_dir(&marks)?;
+    let result = mark(store, id, &marks, 0);
+    std::fs::remove_dir_all(marks)?;
+    result
+}
 /// Collect objects unreachable from retained roots and `latest` (store) or from
 /// retained roots (metadata cache).
 /// Acquire the writer lock and refuse collection while downloads are pending.
@@ -54,6 +69,7 @@ pub fn collect(store: &Store, dry_run: bool) -> Result<GcResult> {
     ensure_dir(&marks)?;
     let result = (|| {
         let mut roots = store.retained()?;
+        roots.extend(store.named_refs()?.into_iter().map(|r| r.snapshot));
         if store.has_latest() {
             roots.push(store.latest()?);
         }

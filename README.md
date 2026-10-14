@@ -38,7 +38,7 @@ Source hardlinks are preserved automatically, including links across directories
 
 A snapshot's flag records whether it contains hardlink groups, so clients skip group checks for trees without links.
 
-Expose `repo/v2/` with nginx, Apache, or another static server that supports byte-range requests. See [docs/nginx.conf](docs/nginx.conf) for a local nginx configuration. Allow public access only to `v2/packs/`, `v2/refs/latest` and `v2/refs/indexes`, and keep `private/` inaccessible. No application server or `serve` command is needed.
+Expose `repo/v2/` with nginx, Apache, or another static server that supports byte-range requests. See [docs/nginx.conf](docs/nginx.conf) for a local nginx configuration. Allow public access only to `v2/packs/`, `v2/refs/latest` and `v2/refs/indexes`, plus `v2/refs/names/` for named versions, and keep `private/` inaccessible. No application server or `serve` command is needed.
 
 ## Complete snapshots
 
@@ -114,6 +114,40 @@ Unchanged files have no payload. Deleted paths are listed, without deleting cons
 
 The baseline's metadata must be available locally or on the retained server snapshot. Importer caches can be partial; keep the server snapshot until clients have fetched any required comparison nodes. Database import and checkpoint commits belong to the caller. Downloading does not advance a confirmed import checkpoint. After import, payloads may be removed while retaining comparison metadata. When the directory has the baseline installed and it verifies, exports reuse its file chunks; otherwise changed payloads are fetched from the source. Exports do not persist a separate content cache.
 
+## Manage a published store
+
+```console
+$ mersync store status ./repo
+$ mersync store versions ./repo
+$ mersync store forget ./repo <old-snapshot-hash>          # preview
+$ mersync store forget ./repo <old-snapshot-hash> --apply  # release retention
+$ mersync store gc ./repo                                # preview cleanup
+$ mersync store gc ./repo --apply                        # delete and compact
+$ mersync store retain ./repo <snapshot-hash>             # protect again before GC
+```
+
+These commands manage an existing local publication directory and support `--json`, `--quiet`, and `-C`. `status` reports the latest snapshot and directory-root hash, retained version count, indexed object count and payload bytes, pack/index counts, and pending downloads. Payload bytes exclude indexes, the lookup database, and orphaned packs; this is an inventory, not a full integrity check.
+
+`versions` lists protected snapshot hashes and their directory-root hashes, with latest first and the rest sorted by hash, including names and their creation dates. Every publication is retained automatically. `forget` releases an explicitly selected old snapshot, and refuses the latest snapshot; its objects remain until `gc --apply`. Forgotten versions disappear from this list unless a named ref still protects them. `retain` can protect a known snapshot again while all its objects still exist. Shared objects used by retained snapshots, named refs, or latest survive cleanup. Keep versions needed by clients for rollback or incremental comparisons. GC also compacts packs and removes orphaned pack/index files; its reported bytes count unreachable indexed payload, not total disk space reclaimed. The existing `mersync gc DIR` command remains available.
+
+### Named versions
+
+```console
+$ mersync publish ./source ./repo --name v1.2.0
+$ mersync store tag ./repo stable v1.2.0
+$ mersync store refs ./repo
+$ mersync clone https://example.com/data ./copy --target v1.2.0
+$ mersync sync --target stable
+$ mersync store untag ./repo stable          # preview
+$ mersync store untag ./repo stable --apply
+```
+
+`store tag DIR NAME [HASH_OR_NAME]` creates a name for a given snapshot hash or existing named version; omitting the version defaults to `latest`. The existing `--target HASH_OR_NAME` option is also supported, but cannot be combined with the positional version. Names use 1–128 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. `latest`, `indexes`, and snapshot hashes are reserved. Names are immutable: an existing name is rejected even if its target is unchanged. Delete it explicitly before reusing it.
+
+Each named ref contains `name`, `snapshot`, and `created_at` (UTC RFC 3339). The date records creation of the name, not the original snapshot. Multiple names can point to the same snapshot with different dates; old unnamed snapshots have no inferred date. `store refs --json` exposes this metadata, and `store versions` includes it alongside root hashes. `clone`, `sync`, and `export --target` accept names as well as hashes and resolve them once per operation.
+
+Named refs independently protect snapshots from GC. To collect an old named version, delete all its names with `untag --apply` and release its automatic hash retention with `forget --apply`, then run `gc --apply`. Latest always remains protected. Ref deletion previews by default. Ref files are public JSON under `v2/refs/names/`; allow that path in static hosting (see the updated nginx example). Publication writes packs before the named ref and then updates latest; interruption can leave a valid named ref while latest still points at the previous publication.
+
 ## Inspect, diff and garbage collection
 
 ```console
@@ -136,7 +170,7 @@ $ mersync gc ./repo --apply
 
 ## Current limits
 
-Requests run sequentially with a bound of one, connection reuse, timeouts, and bounded retries. Adjacent chunks and the uncached children of a directory page are fetched with single range requests. Changed files are reconstructed in full, reusing chunks from their installed predecessor; unchanged files retain their inode through temporary hardlinks. Cross-file chunk reuse, reflinks and whole-tree atomic installation are not implemented. JSON is inspection/report output, not an alternative wire format. Per-record database checkpoint APIs, signatures, automatic retention expiry, and client adoption of unmanaged files are future work. POSIX permissions other than executable bits, ownership, ACLs and xattrs are not preserved.
+Requests run sequentially with a bound of one, connection reuse, timeouts, and bounded retries. Adjacent chunks and the uncached children of a directory page are fetched with single range requests. Changed files are reconstructed in full, reusing chunks from their installed predecessor; unchanged files retain their inode through temporary hardlinks. Cross-file chunk reuse, reflinks and whole-tree atomic installation are not implemented. JSON is used for reports and named references; snapshot metadata remains canonical CBOR. Per-record database checkpoint APIs, signatures, automatic retention expiry, and client adoption of unmanaged files are future work. POSIX permissions other than executable bits, ownership, ACLs and xattrs are not preserved.
 
 See [DESIGN.md](DESIGN.md) for exact schemas and Buzhash constants, [SPEC.md](SPEC.md) for requirements, and [docs/benchmarks.md](docs/benchmarks.md) for the benchmark runner and validation limits.
 

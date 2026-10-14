@@ -682,6 +682,21 @@ impl Store {
     pub fn pack_list(&self) -> Result<BTreeSet<Id>> {
         Ok(self.pack_index().packs()?.into_iter().collect())
     }
+    /// Unique indexed object count and payload bytes. Caller holds the writer lock.
+    /// Excludes index/database overhead and orphaned pack files.
+    pub fn pack_stats(&self) -> Result<(u64, u64)> {
+        if self.is_metadata() {
+            return Err(invalid("not a published pack store"));
+        }
+        self.pack_index()
+            .conn()?
+            .query_row(
+                "SELECT count(*), coalesce(sum(length), 0) FROM objects",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(sql)
+    }
     /// Remove dead objects by rewriting packs that contain them (and consolidating
     /// many small packs), then publish a fresh index set. Unreferenced pack and idx
     /// files left by interrupted publications are deleted. The caller must hold the

@@ -602,6 +602,11 @@ pub fn publish(source: &Path, store: &Store, params: Params, timestamps: bool) -
     )
 }
 pub fn publish_with(source: &Path, store: &Store, opt: Options) -> Result<Id> {
+    publish_named(source, store, opt, None)
+}
+
+/// Publish with an optional new named reference, under the same writer lock.
+pub fn publish_named(source: &Path, store: &Store, opt: Options, name: Option<&str>) -> Result<Id> {
     let params = opt.params;
     params.validate()?;
     if opt.max_depth == Some(0) {
@@ -614,6 +619,9 @@ pub fn publish_with(source: &Path, store: &Store, opt: Options) -> Result<Id> {
         return Err(invalid("source and store must not overlap"));
     }
     let _guard = store.writer_lock()?;
+    if let Some(name) = name {
+        store.check_new_ref(name)?;
+    }
     let store = store.publication_batch()?;
     let (root, hardlinks) = publish_root(&source, &store, opt)?;
     let id = store.put_object(&Object::Snapshot {
@@ -621,6 +629,9 @@ pub fn publish_with(source: &Path, store: &Store, opt: Options) -> Result<Id> {
         params,
         hardlinks,
     })?;
+    if let Some(name) = name {
+        store.create_ref(name, id)?;
+    }
     store.publish_ref(id)?;
     tracing::debug!("published snapshot {id} (root directory {root}, hardlinks {hardlinks})");
     Ok(id)

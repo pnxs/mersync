@@ -1,3 +1,5 @@
+mod store;
+
 use bytesize::ByteSize;
 use clap::{Parser, Subcommand, ValueEnum};
 use mersync_core::{Id, Kind, Object, OrInvalid, Params, Result, invalid};
@@ -54,13 +56,18 @@ enum VerifyExisting {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect and manage a local published store.
+    Store {
+        #[command(subcommand)]
+        command: store::Command,
+    },
     /// Create a directory that follows a store, and sync it for the first time.
     Clone {
         /// Store URL (https://, or file:// for a local store).
         url: String,
         /// Directory to create or fill [default: current directory].
         directory: Option<PathBuf>,
-        /// Snapshot hash to install instead of the latest one.
+        /// Snapshot hash or named ref to install instead of the latest one.
         #[arg(long, default_value = "latest")]
         target: String,
         /// Permit a plain http:// URL.
@@ -80,7 +87,7 @@ enum Command {
     },
     /// Bring the current mersync directory up to date with its store.
     Sync {
-        /// Snapshot hash to install instead of the latest one (also rolls back).
+        /// Snapshot hash or named ref to install instead of the latest one (also rolls back).
         #[arg(long, default_value = "latest")]
         target: String,
     },
@@ -89,7 +96,7 @@ enum Command {
         /// Baseline snapshot hash the consumer already has.
         #[arg(long)]
         from: Id,
-        /// Snapshot hash to export.
+        /// Snapshot hash or named ref to export.
         #[arg(long, default_value = "latest")]
         target: String,
         /// New package directory (receives files/ and changes.json).
@@ -103,6 +110,9 @@ enum Command {
     Publish {
         source: PathBuf,
         store: PathBuf,
+        /// Create a named version with a UTC creation timestamp.
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long, default_value_t = 16384)]
         min_chunk: u64,
         #[arg(long, default_value_t = 262144)]
@@ -234,7 +244,10 @@ fn resolve_target(source: &mut UrlSource, target: &str) -> Result<Id> {
     if target == "latest" {
         source.latest()
     } else {
-        target.parse()
+        match target.parse() {
+            Ok(id) => Ok(id),
+            Err(_) => source.named_target(target),
+        }
     }
 }
 
@@ -771,6 +784,7 @@ fn run(cli: Cli) -> Result<()> {
         }
     };
     match cli.command {
+        Command::Store { command } => store::run(command, &out, &cwd),
         Command::Clone {
             url,
             directory,
@@ -893,6 +907,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Publish {
             source,
             store,
+            name,
             min_chunk,
             max_chunk,
             mask_bits,
@@ -905,7 +920,7 @@ fn run(cli: Cli) -> Result<()> {
                 VerifyExisting::Full => Verify::Full,
                 VerifyExisting::Fast => Verify::Fast,
             });
-            let id = mersync_publisher::publish_with(
+            let id = mersync_publisher::publish_named(
                 &source,
                 &store,
                 mersync_publisher::Options {
@@ -918,6 +933,7 @@ fn run(cli: Cli) -> Result<()> {
                     timestamps,
                     max_depth: max_depth.map(|d| d as usize),
                 },
+                name.as_deref(),
             )?;
             out.emit(
                 json!({"root": id, "seconds": started.elapsed().as_secs_f64()}),
@@ -936,24 +952,7 @@ fn run(cli: Cli) -> Result<()> {
             let _guard = store.writer_lock()?;
             print_diff(&out, &mut store, from, to)
         }
-        Command::Gc { store, apply } => {
-            let store = Store::new(here(store))?;
-            let result = mersync_sync::gc::collect(&store, !apply)?;
-            out.emit(serde_json::to_value(&result).or_invalid()?, || {
-                let what = format!(
-                    "{} ({})",
-                    plural(result.objects, "object"),
-                    bytes(result.bytes)
-                );
-                if result.objects == 0 {
-                    "Nothing to remove.\n".into()
-                } else if result.dry_run {
-                    format!("Would remove {what}; run again with --apply to delete them.\n")
-                } else {
-                    format!("Removed {what}.\n")
-                }
-            })
-        }
+        Command::Gc { store, apply } => store::gc(&Store::open(here(store))?, apply, &out),
         Command::Tree {
             path,
             snapshot,
