@@ -6,7 +6,9 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+mod config;
 mod lookup;
+pub use config::{STORE_CONFIG, StoreConfig};
 mod metadata;
 mod pack;
 pub use lookup::{
@@ -177,7 +179,8 @@ impl Root {
 }
 
 /// How a writer checks an object that already exists under the same ID.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Verify {
     /// Read the stored bytes back and compare them (detects store corruption).
     #[default]
@@ -195,6 +198,7 @@ pub struct Store {
     packs: Option<std::sync::Arc<pack::Index>>,
     writer: Option<std::sync::Arc<std::sync::Mutex<Option<pack::Writer>>>>,
     verify: Verify,
+    config: StoreConfig,
 }
 
 impl Store {
@@ -213,6 +217,7 @@ impl Store {
     /// Open or create a published pack store.
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
+        let config = StoreConfig::load(&root)?;
         if root.join("metadata.db").exists() {
             return Err(invalid(format!(
                 "{} is a client metadata directory, not a store",
@@ -242,7 +247,8 @@ impl Store {
             root,
             db: None,
             writer: None,
-            verify: Verify::Full,
+            verify: config.verify_existing,
+            config,
         };
         // Bring the lookup table up to date unless another writer is active.
         drop(s.writer_lock());

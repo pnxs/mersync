@@ -772,3 +772,112 @@ fn reindex_upgrades_existing_store_without_changing_versions() {
     mersync(cwd, &["clone", &file_url(&cwd.join("repo")), "copy"]);
     assert_eq!(fs::read(cwd.join("copy/file")).unwrap(), b"hello");
 }
+
+#[test]
+fn store_init_and_config_persist_defaults_and_publish_overrides() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    assert!(
+        fails(
+            cwd,
+            &["store", "init", "invalid", "--max-pack-size", "1MiB"]
+        )
+        .contains("8 MiB")
+    );
+    assert!(!cwd.join("invalid").exists());
+    let init = json(
+        cwd,
+        &[
+            "store",
+            "init",
+            "repo",
+            "--min-chunk",
+            "4",
+            "--max-chunk",
+            "4",
+            "--mask-bits",
+            "10",
+            "--max-pack-size",
+            "8MiB",
+            "--timestamps",
+            "--max-depth",
+            "2",
+            "--verify-existing",
+            "fast",
+        ],
+    );
+    assert_eq!(init["config"]["max_pack_bytes"], 8 * 1024 * 1024);
+    assert_eq!(init["config"]["verify_existing"], "fast");
+    assert!(cwd.join("repo/private/.htaccess").exists());
+    let status = json(cwd, &["store", "status", "repo"]);
+    assert_eq!(status["objects"], 0);
+    assert_eq!(status["latest"], serde_json::Value::Null);
+    assert_eq!(status["config"], init["config"]);
+    assert!(fails(cwd, &["store", "init", "repo"]).contains("already exists"));
+    assert_eq!(
+        json(cwd, &["store", "config", "repo"])["config"],
+        init["config"]
+    );
+    fs::create_dir(cwd.join("source")).unwrap();
+    fs::write(cwd.join("source/file"), b"AAAABBBBCCCC").unwrap();
+    let a = json(cwd, &["store", "publish", "source", "repo"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(json(cwd, &["inspect", "repo", &a])["params"]["max"], 4);
+    let b = json(
+        cwd,
+        &[
+            "store",
+            "publish",
+            "source",
+            "repo",
+            "--max-chunk",
+            "8",
+            "--timestamps=false",
+            "--no-max-depth",
+            "--verify-existing",
+            "full",
+        ],
+    )["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(json(cwd, &["inspect", "repo", &b])["params"]["max"], 8);
+    assert_eq!(
+        json(cwd, &["store", "config", "repo"])["config"],
+        init["config"]
+    );
+    assert_eq!(
+        json(cwd, &["store", "publish", "source", "repo"])["root"],
+        a
+    );
+    let updated = json(
+        cwd,
+        &[
+            "store",
+            "config",
+            "repo",
+            "--max-chunk",
+            "16",
+            "--timestamps=false",
+            "--no-max-depth",
+            "--verify-existing",
+            "full",
+        ],
+    );
+    assert_eq!(updated["config"]["timestamps"], false);
+    assert_eq!(updated["config"]["max_depth"], serde_json::Value::Null);
+    let c = json(cwd, &["store", "publish", "source", "repo"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(json(cwd, &["inspect", "repo", &c])["params"]["max"], 16);
+    fails(cwd, &["store", "config", "repo", "--min-chunk", "32"]);
+    assert_eq!(
+        json(cwd, &["store", "config", "repo"])["config"],
+        updated["config"]
+    );
+    fs::write(cwd.join("repo/private/config.json"), b"{\"version\":999}").unwrap();
+    assert!(fails(cwd, &["store", "status", "repo"]).contains("unsupported store config version"));
+}

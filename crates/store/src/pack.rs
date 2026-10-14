@@ -466,9 +466,9 @@ impl Writer {
         })
     }
     /// Check whether adding `next` bytes would exceed a nonempty pack's byte or object bound.
-    fn full(&self, next: usize) -> bool {
+    fn full(&self, next: usize, max_bytes: u64) -> bool {
         !self.entries.is_empty()
-            && (self.len + next as u64 > MAX_PACK_BYTES || self.entries.len() >= MAX_PACK_OBJECTS)
+            && (self.len + next as u64 > max_bytes || self.entries.len() >= MAX_PACK_OBJECTS)
     }
     /// Append bytes and record their offset under `id`, updating the pack hash and length.
     /// The caller is responsible for size limits and duplicate-ID checks.
@@ -573,7 +573,10 @@ impl Store {
         if let Some(loc) = self.pack_locate(id)? {
             return self.check_existing(loc.length as u64, || self.read_location(loc), b);
         }
-        if guard.as_ref().is_some_and(|w| w.full(b.len())) {
+        if guard
+            .as_ref()
+            .is_some_and(|w| w.full(b.len(), self.config.max_pack_bytes))
+        {
             self.publish_pack(guard.take().unwrap())?;
         }
         if guard.is_none() {
@@ -730,9 +733,9 @@ impl Store {
                     bytes += loc.length as u64;
                 }
             }
-            if alive < entries.len() {
+            if alive < entries.len() || live_bytes > self.config.max_pack_bytes {
                 rewrite.insert(pack);
-            } else if live_bytes < SMALL_PACK {
+            } else if live_bytes < SMALL_PACK.min(self.config.max_pack_bytes / 2) {
                 small.push(pack);
             }
         }
@@ -763,7 +766,10 @@ impl Store {
                     }
                     let mut b = vec![0; loc.length as usize];
                     file.read_exact_at(&mut b, loc.offset)?;
-                    if writer.as_ref().is_some_and(|w| w.full(b.len())) {
+                    if writer
+                        .as_ref()
+                        .is_some_and(|w| w.full(b.len(), self.config.max_pack_bytes))
+                    {
                         let installed = self.install_pack(writer.take().unwrap())?;
                         index.update(&installed.entries, &BTreeSet::new(), &[])?;
                         created.extend(installed.packs.into_keys());

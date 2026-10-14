@@ -20,6 +20,21 @@ Commands print readable text. Options for every command:
 - `--debug[=LEVEL]` prints diagnostic traces to stderr. `--debug` (level `debug`) shows every HTTP request or local store read with its byte range, status, size and kind (metadata, chunks or prefetch), index loading, and each file a sync writes. `--debug=trace` adds every object lookup (local cache, prefetch or pack location) and each unchanged or linked file. `info`, `warn` and `error` narrow the output. Without `--debug`, warnings such as HTTP retries are shown unless `--quiet` is given; `RUST_LOG` can still select any target.
 - `-C DIR` runs as if started in `DIR`.
 
+## Initialize and configure a store
+
+```console
+$ mersync store init ./repo --min-chunk 16KiB --max-chunk 256KiB --mask-bits 16 --max-pack-size 64MiB
+$ mersync store config ./repo
+$ mersync store config ./repo --max-pack-size 32MiB
+$ mersync store publish ./dataset ./repo
+```
+
+`store init` creates an empty store with no published version and saves defaults in `private/config.json`. It refuses to overwrite an existing store; use `store config` to inspect or update one. Configuration is loaded and validated whenever a local store is opened. Older stores without this file retain the previous defaults: 16 KiB minimum chunks, 256 KiB maximum chunks, 16 mask bits, 1 GiB maximum packs, no timestamps or depth limit, and full verification. Clients do not read this private file: snapshots contain their own chunking parameters.
+
+`init`, `config`, and `publish` accept `--min-chunk`, `--max-chunk`, `--mask-bits`, `--max-pack-size`, `--timestamps[=true|false]`, `--max-depth`, `--no-max-depth`, and `--verify-existing full|fast`. Sizes accept byte counts or suffixes such as `64MiB`. Omitted settings inherit existing defaults. Publish options override configuration for that invocation only; `store config` persists changes. Changing chunking affects new snapshots and can reduce reuse across versions; existing snapshots remain readable.
+
+Content chunks can be at most 1 MiB. Pack limits range from 8 MiB (enough for the largest metadata object) to 1 GiB. Publishing reuses existing chunks **and metadata objects** and writes only new objects, rolling over packs at the configured limit. Republishing identical content needs no new pack. Updating the limit leaves existing packs intact until GC; `store gc --apply` splits oversized packs and respects the limit during compaction. Smaller packs do not require clients to fetch complete indexes: selective lookup pages are independently bounded.
+
 ## Publish and serve
 
 ```console
@@ -44,7 +59,7 @@ Opening or creating a store installs `private/.htaccess` with `Require all denie
 
 ### Selective index loading
 
-New publications maintain a hash-routed lookup tree. On a cache miss the client reads the 130-byte `v2/refs/lookup` pointer, follows only the routing pages for the object's hash, then fetches the matching leaf. Routing pages are 529 bytes; leaves contain at most 256 locations (19,457 bytes). No complete `.idx` files or index list are needed on this path. Leaf locations persist in the client SQLite cache; routing pages use a bounded in-memory cache. Packs remain range-readable and are capped at 1 GiB or 1,048,576 objects.
+New publications maintain a hash-routed lookup tree. On a cache miss the client reads the 130-byte `v2/refs/lookup` pointer, follows only the routing pages for the object's hash, then fetches the matching leaf. Routing pages are 529 bytes; leaves contain at most 256 locations (19,457 bytes). No complete `.idx` files or index list are needed on this path. Leaf locations persist in the client SQLite cache; routing pages use a bounded in-memory cache. Packs remain range-readable and use the configured size cap (1 GiB by default), with at most 1,048,576 objects each.
 
 Upgrade an existing store without republishing its data:
 

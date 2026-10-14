@@ -2,9 +2,8 @@ use super::elapsed;
 use super::{
     Id, Object, OrInvalid, Output, Path, PathBuf, Result, Store, bytes, invalid, json, plural,
 };
-use clap::{Subcommand, ValueEnum};
-use mersync_core::Params;
-use mersync_store::Verify;
+use clap::{Args, Subcommand, ValueEnum};
+use mersync_store::{INDEX_LIST, STORE_CONFIG, StoreConfig, Verify};
 use std::time::Instant;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -15,8 +14,106 @@ pub enum VerifyExisting {
     Fast,
 }
 
+/// Overrides shared by init/config/publish. Omitted values keep persisted defaults.
+#[derive(Args, Default)]
+pub struct ConfigOptions {
+    /// Minimum content chunk size, in bytes or with a suffix (e.g. 16KiB).
+    #[arg(long, value_parser = parse_size)]
+    min_chunk: Option<u64>,
+    /// Maximum content chunk size (up to 1MiB).
+    #[arg(long, value_parser = parse_size)]
+    max_chunk: Option<u64>,
+    /// Content-defined boundary mask bits (1-20).
+    #[arg(long)]
+    mask_bits: Option<u64>,
+    /// Maximum new pack size (8MiB-1GiB), including during GC.
+    #[arg(long, value_parser = parse_size)]
+    max_pack_size: Option<u64>,
+    /// Preserve modification times; use --timestamps=false to disable.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    timestamps: Option<bool>,
+    /// Directory depth limit (root is 0).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..), conflicts_with = "no_max_depth")]
+    max_depth: Option<u64>,
+    /// Clear the configured directory depth limit.
+    #[arg(long)]
+    no_max_depth: bool,
+    /// How existing objects are checked before reuse.
+    #[arg(long, value_enum)]
+    verify_existing: Option<VerifyExisting>,
+}
+fn parse_size(value: &str) -> std::result::Result<u64, String> {
+    value
+        .parse::<bytesize::ByteSize>()
+        .map(|n| n.as_u64())
+        .map_err(|e| e.to_string())
+}
+impl ConfigOptions {
+    fn has_updates(&self) -> bool {
+        self.min_chunk.is_some()
+            || self.max_chunk.is_some()
+            || self.mask_bits.is_some()
+            || self.max_pack_size.is_some()
+            || self.timestamps.is_some()
+            || self.max_depth.is_some()
+            || self.no_max_depth
+            || self.verify_existing.is_some()
+    }
+    fn apply(self, mut config: StoreConfig) -> Result<StoreConfig> {
+        if let Some(v) = self.min_chunk {
+            config.min_chunk = v;
+        }
+        if let Some(v) = self.max_chunk {
+            config.max_chunk = v;
+        }
+        if let Some(v) = self.mask_bits {
+            config.mask_bits = v;
+        }
+        if let Some(v) = self.max_pack_size {
+            config.max_pack_bytes = v;
+        }
+        if let Some(v) = self.timestamps {
+            config.timestamps = v;
+        }
+        if let Some(v) = self.max_depth {
+            config.max_depth = Some(v as usize);
+        }
+        if self.no_max_depth {
+            config.max_depth = None;
+        }
+        if let Some(v) = self.verify_existing {
+            config.verify_existing = match v {
+                VerifyExisting::Full => Verify::Full,
+                VerifyExisting::Fast => Verify::Fast,
+            };
+        }
+        config.validate()?;
+        Ok(config)
+    }
+}
+fn config_output(out: &Output, store: &Store) -> Result<()> {
+    let config = store.config();
+    out.emit(json!({"store": store.root, "config": config}), || format!(
+        "Store         {}\nChunking      {} min / {} max / {} mask bits\nMax pack      {}\nTimestamps    {}\nMax depth     {}\nVerify        {:?}\n",
+        store.root.display(), bytes(config.min_chunk), bytes(config.max_chunk), config.mask_bits,
+        bytes(config.max_pack_bytes), config.timestamps,
+        config.max_depth.map_or("unlimited".into(), |n| n.to_string()), config.verify_existing))
+}
+
 #[derive(Subcommand)]
 pub enum Command {
+    /// Create an empty store with persistent publication defaults.
+    Init {
+        store: PathBuf,
+        #[command(flatten)]
+        options: ConfigOptions,
+    },
+    /// Show or update persistent publication defaults.
+    Config {
+        store: PathBuf,
+        #[command(flatten)]
+        options: ConfigOptions,
+    },
     /// Publish a quiesced source directory into a store.
     Publish {
         source: PathBuf,
@@ -24,23 +121,8 @@ pub enum Command {
         /// Create a named version with a UTC creation timestamp.
         #[arg(long)]
         name: Option<String>,
-        #[arg(long, default_value_t = 16384)]
-        min_chunk: u64,
-        #[arg(long, default_value_t = 262144)]
-        max_chunk: u64,
-        #[arg(long, default_value_t = 16)]
-        mask_bits: u64,
-        /// Preserve modification times.
-        #[arg(long)]
-        timestamps: bool,
-        /// Keep separate directory nodes only down to this depth (the root is 0); a
-        /// directory at this depth lists its whole subtree, so deep trees need fewer
-        /// objects and lookups.
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
-        max_depth: Option<u64>,
-        /// How objects already in the store are checked before reuse.
-        #[arg(long, value_enum, default_value = "full")]
-        verify_existing: VerifyExisting,
+        #[command(flatten)]
+        options: ConfigOptions,
     },
 
     /// Build selective HTTP lookup pages for an existing store.
@@ -112,31 +194,20 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
         source,
         store,
         name,
-        min_chunk,
-        max_chunk,
-        mask_bits,
-        timestamps,
-        max_depth,
-        verify_existing,
+        options,
     } = command
     {
         let (source, store_path) = (here(source), here(store));
-        let store = Store::new(&store_path)?.with_verify(match verify_existing {
-            VerifyExisting::Full => Verify::Full,
-            VerifyExisting::Fast => Verify::Fast,
-        });
+        let store = Store::new(&store_path)?;
+        let config = options.apply(store.config().clone())?;
+        let store = store.with_config(config.clone())?;
         let id = mersync_publisher::publish_named(
             &source,
             &store,
             mersync_publisher::Options {
-                params: Params {
-                    version: 1,
-                    min: min_chunk,
-                    max: max_chunk,
-                    mask_bits,
-                },
-                timestamps,
-                max_depth: max_depth.map(|d| d as usize),
+                params: config.params(),
+                timestamps: config.timestamps,
+                max_depth: config.max_depth,
             },
             name.as_deref(),
         )?;
@@ -152,8 +223,34 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
             },
         );
     }
+    if let Command::Init { store, options } = command {
+        let path = here(store);
+        let config = options.apply(StoreConfig::default())?;
+        if path.join(INDEX_LIST).exists() || path.join(STORE_CONFIG).exists() {
+            return Err(invalid(
+                "store already exists; use `mersync store config` to change its defaults",
+            ));
+        }
+        let mut store = Store::new(&path)?;
+        let _guard = store.writer_lock()?;
+        if path.join(STORE_CONFIG).exists() || store.has_latest() || !store.index_list()?.is_empty()
+        {
+            return Err(invalid("store was initialized or published concurrently"));
+        }
+        store.save_config(config)?;
+        return config_output(out, &store);
+    }
+    if let Command::Config { store, options } = command {
+        let mut store = Store::open(here(store))?;
+        let _guard = store.writer_lock()?;
+        if options.has_updates() {
+            let config = options.apply(store.config().clone())?;
+            store.save_config(config)?;
+        }
+        return config_output(out, &store);
+    }
     let path = match &command {
-        Command::Publish { .. } => unreachable!(),
+        Command::Publish { .. } | Command::Init { .. } | Command::Config { .. } => unreachable!(),
         Command::Reindex { store }
         | Command::Refs { store }
         | Command::Tag { store, .. }
@@ -237,7 +334,7 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
             let pending = store.has_pending()?;
             let root = latest.map(|id| snapshot_root(&store, id)).transpose()?;
             out.emit(json!({"store": store.root, "latest": latest, "root": root,
-                "retained": retained.len(), "named_refs": refs.len(), "objects": objects, "bytes": size,
+                "config": store.config(), "retained": retained.len(), "named_refs": refs.len(), "objects": objects, "bytes": size,
                 "packs": packs, "indexes": indexes, "pending": pending}), || {
                 format!("Store      {}\nLatest     {}\nRoot       {}\nRetained   {} snapshots\nNamed refs {}\nObjects    {} ({}, indexed payload)\nPacks      {packs}\nIndexes    {indexes}\nPending    {}\n",
                     store.root.display(), latest.map_or("(none)".into(), |id| id.to_string()),
@@ -304,7 +401,10 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
                 else { format!("Would release snapshot {hash}; run again with --apply. Objects remain until garbage collection.\n") }
             })
         }
-        Command::Gc { .. } | Command::Publish { .. } => unreachable!(),
+        Command::Gc { .. }
+        | Command::Publish { .. }
+        | Command::Init { .. }
+        | Command::Config { .. } => unreachable!(),
     }
 }
 

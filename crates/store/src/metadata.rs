@@ -16,6 +16,7 @@ impl Store {
             packs: None,
             writer: None,
             verify: Verify::Full,
+            config: StoreConfig::default(),
         };
         let _guard = s.writer_lock()?;
         let path = s.root.join("metadata.db");
@@ -48,6 +49,7 @@ impl Store {
             packs: None,
             writer: None,
             verify: Verify::Full,
+            config: StoreConfig::default(),
         };
         sync_dir(&s.root)?;
         Ok(s)
