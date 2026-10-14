@@ -160,11 +160,19 @@ $ mersync diff ./repo <old-root> <new-root>
 ~ changed-file
 - removed-dir/
 3 changes
+$ mersync diff ./repo <old-root> <new-root> --verbose
+~ data.bin  [chunks: 2/6 different, 4 reused (66.7%); total 3 -> 6]  [data: 128 KiB different, 256 KiB reused; total 192 KiB -> 384 KiB]
+1 change
+Chunks (changed files): 2/6 different, 4 reused (66.7%); total 3 -> 6
+Data (changed files): 128 KiB different, 256 KiB reused (66.7%); total 192 KiB -> 384 KiB
+Estimated content download: 128 KiB (excludes metadata and protocol overhead)
 $ mersync inspect ./repo <metadata-object-hash>
 $ mersync gc ./repo
 Would remove 12 objects (3.4 MiB); run again with --apply to delete them.
 $ mersync gc ./repo --apply
 ```
+
+`diff -v` (`--verbose`) reads chunk-list metadata for each changed file and reports different/total target chunks, reused chunks and their percentage, and old → new totals. A target chunk is reusable if its hash and length appear anywhere in the old version of that same file; moved and repeated chunks count as reusable. Counts describe chunk occurrences, not unique hashes. Data statistics sum actual chunk lengths and show a separate byte reuse percentage. Added files have all chunks different, deleted files report their old chunks as removed, and metadata-only changes can have zero different chunks. Empty files have zero chunks. Unchanged files are skipped and cross-file reuse is not counted. Payload bytes are never read. With `--json --verbose`, file changes gain a `chunks` object with `old_total`, `total`, `different`, and `reused`, plus `old_bytes`, `total_bytes`, `different_bytes`, and `reused_bytes` (exact byte counts); a final `chunk_summary` object sums those counts across changed files. Text output ends with the same totals and an overall reuse percentage calculated from summed counts. Unchanged files are excluded, and deleted files contribute only to the old total. The estimated content download is `different_bytes`, assuming the old file contents are available and valid. It is a per-file payload estimate: metadata, protocol overhead, retries, and range prefetching are excluded; hardlink sharing can reduce actual transfer. Ordinary diff output stays unchanged.
 
 `tree` shows a snapshot's Merkle tree with hashes: by default only directories (with their numbers of subdirectories and files); `--files` adds files, `--all` shows the raw structure including directory pages, and `--chunks` adds each file's chunk lists. Give a path to show one directory or file; a file is shown with its chunks, sizes and byte offsets. Inside a mersync directory it uses the installed snapshot and paths relative to the current directory; `--store DIR` reads a store (its latest snapshot, or `--snapshot HASH`). `--depth N` limits directory levels and `--full-hashes` prints whole hashes. `inspect` verifies and describes a single metadata object; chunk bytes are not metadata objects. `diff` lists changes without reading content (`+` added, `~` updated, `-` deleted, `/` marks directories); with `--json` it emits the change-report schema. `gc` only reports unless `--apply` is given, and locks against concurrent publication/downloads. It retains published snapshot roots (`private/retained/`). A synced directory's `metadata.db` keeps only the installed snapshot and the latest export target, without chunk lists; the rest is removed automatically once the cache has doubled since its last cleanup, and a changed file's installed copy is re-chunked to find reusable chunks. Published source snapshots and comparison metadata have no automatic retention expiry.
 

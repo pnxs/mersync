@@ -355,6 +355,69 @@ pub fn diff(
 /// anchor; absence means the file is independent.
 pub const REPORT_VERSION: u64 = 1;
 
+/// Chunk occurrences in the target file, compared with content available in its
+/// previous version. A repeated or moved chunk can reuse any matching old chunk.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct ChunkDiff {
+    pub old_total: u64,
+    pub total: u64,
+    pub different: u64,
+    pub reused: u64,
+    pub old_bytes: u64,
+    pub total_bytes: u64,
+    pub different_bytes: u64,
+    pub reused_bytes: u64,
+}
+
+/// Compare file chunk references without reading payloads. `None` represents an
+/// added/deleted side. Validate chunk-tree totals against the file's size.
+pub fn chunk_diff(source: &mut dyn Source, old: Option<Id>, new: Option<Id>) -> Result<ChunkDiff> {
+    fn visit(
+        source: &mut dyn Source,
+        file: Option<Id>,
+        mut emit: impl FnMut(Id, u64) -> Result<()>,
+    ) -> Result<(u64, u64)> {
+        let Some(file) = file else { return Ok((0, 0)) };
+        let Object::File { size, tree, .. } = source.object(file)? else {
+            return Err(invalid("expected File"));
+        };
+        let (bytes, count) = match tree {
+            Some(tree) => chunks(source, tree, |_, id, length| emit(id, length))?,
+            None => (0, 0),
+        };
+        if bytes != size {
+            return Err(invalid("file chunk totals mismatch"));
+        }
+        Ok((bytes, count))
+    }
+    let mut available = std::collections::BTreeSet::new();
+    let (old_bytes, old_total) = visit(source, old, |id, length| {
+        available.insert((id, length));
+        Ok(())
+    })?;
+    let mut reused = 0;
+    let mut reused_bytes = 0u64;
+    let (total_bytes, total) = visit(source, new, |id, length| {
+        if available.contains(&(id, length)) {
+            reused += 1;
+            reused_bytes = reused_bytes
+                .checked_add(length)
+                .ok_or_else(|| invalid("chunk sum overflow"))?;
+        }
+        Ok(())
+    })?;
+    Ok(ChunkDiff {
+        old_total,
+        total,
+        different: total - reused,
+        reused,
+        old_bytes,
+        total_bytes,
+        different_bytes: total_bytes - reused_bytes,
+        reused_bytes,
+    })
+}
+
 /// Validate groups in a snapshot that advertises hardlinks.
 /// Require a shared file ID, at least two members, and the smallest path as each anchor.
 /// Return immediately when the snapshot does not advertise hardlinks.

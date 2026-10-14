@@ -132,7 +132,14 @@ enum Command {
         verify_existing: VerifyExisting,
     },
     /// List the changes between two snapshots of a store without reading content.
-    Diff { store: PathBuf, from: Id, to: Id },
+    Diff {
+        store: PathBuf,
+        from: Id,
+        to: Id,
+        /// Show different/total chunks and reuse for each changed file.
+        #[arg(short, long)]
+        verbose: bool,
+    },
     /// Remove unreferenced objects from a store (shows what would go unless --apply).
     Gc {
         store: PathBuf,
@@ -337,7 +344,7 @@ fn sync(out: &Output, dir: &Workdir, target: &str, started: Instant) -> Result<(
     )
 }
 
-fn print_diff(out: &Output, store: &mut Store, from: Id, to: Id) -> Result<()> {
+fn print_diff(out: &Output, store: &mut Store, from: Id, to: Id, verbose: bool) -> Result<()> {
     mersync_sync::tree::validate_hardlink_groups(store, to)?;
     let mut w = io::stdout().lock();
     if out.json {
@@ -348,13 +355,47 @@ fn print_diff(out: &Output, store: &mut Store, from: Id, to: Id) -> Result<()> {
         )?;
     }
     let mut count = 0u64;
+    let mut summary = mersync_sync::tree::ChunkDiff::default();
+    // Share the store's index and writer lock while the diff walker borrows `store`.
+    let mut chunk_source = store.clone();
     mersync_sync::tree::diff(store, from, to, |c| {
+        let chunks = if verbose && c.kind == Kind::File {
+            Some(mersync_sync::tree::chunk_diff(
+                &mut chunk_source,
+                c.old,
+                c.new,
+            )?)
+        } else {
+            None
+        };
+        if let Some(chunks) = &chunks {
+            for (total, value) in [
+                (&mut summary.old_total, chunks.old_total),
+                (&mut summary.total, chunks.total),
+                (&mut summary.different, chunks.different),
+                (&mut summary.reused, chunks.reused),
+                (&mut summary.old_bytes, chunks.old_bytes),
+                (&mut summary.total_bytes, chunks.total_bytes),
+                (&mut summary.different_bytes, chunks.different_bytes),
+                (&mut summary.reused_bytes, chunks.reused_bytes),
+            ] {
+                *total = total
+                    .checked_add(value)
+                    .ok_or_else(|| invalid("chunk summary overflow"))?;
+            }
+        }
         // Quiet still walks both trees so problems surface as errors.
         if out.json {
             if count > 0 {
                 write!(w, ",")?;
             }
-            serde_json::to_writer(&mut w, &c).or_invalid()?;
+            if let Some(chunks) = &chunks {
+                let mut value = serde_json::to_value(&c).or_invalid()?;
+                value["chunks"] = serde_json::to_value(chunks).or_invalid()?;
+                serde_json::to_writer(&mut w, &value).or_invalid()?;
+            } else {
+                serde_json::to_writer(&mut w, &c).or_invalid()?;
+            }
         } else if !out.quiet {
             let mark = match c.operation {
                 Operation::Add => '+',
@@ -363,15 +404,91 @@ fn print_diff(out: &Output, store: &mut Store, from: Id, to: Id) -> Result<()> {
             };
             let slash = if c.kind == Kind::Directory { "/" } else { "" };
             let path = if c.path.is_empty() { "." } else { &c.path };
-            writeln!(w, "{mark} {path}{slash}")?;
+            write!(w, "{mark} {path}{slash}")?;
+            if let Some(chunks) = chunks {
+                if c.operation == Operation::Delete {
+                    write!(
+                        w,
+                        "  [chunks: {} removed; total {} -> 0]",
+                        chunks.old_total, chunks.old_total
+                    )?;
+                } else {
+                    write!(
+                        w,
+                        "  [chunks: {}/{} different, {} reused",
+                        chunks.different, chunks.total, chunks.reused
+                    )?;
+                    if chunks.total > 0 {
+                        write!(
+                            w,
+                            " ({:.1}%)",
+                            100.0 * chunks.reused as f64 / chunks.total as f64
+                        )?;
+                    }
+                    write!(w, "; total {} -> {}]", chunks.old_total, chunks.total)?;
+                }
+                write!(
+                    w,
+                    "  [data: {} different, {} reused; total {} -> {}]",
+                    bytes(chunks.different_bytes),
+                    bytes(chunks.reused_bytes),
+                    bytes(chunks.old_bytes),
+                    bytes(chunks.total_bytes)
+                )?;
+            }
+            writeln!(w)?;
         }
         count += 1;
         Ok(())
     })?;
     if out.json {
-        writeln!(w, "]}}")?;
+        write!(w, "]")?;
+        if verbose {
+            write!(w, ",\"chunk_summary\":")?;
+            serde_json::to_writer(&mut w, &summary).or_invalid()?;
+        }
+        writeln!(w, "}}")?;
     } else if !out.quiet {
         writeln!(w, "{}", plural(count, "change"))?;
+        if verbose {
+            write!(
+                w,
+                "Chunks (changed files): {}/{} different, {} reused",
+                summary.different, summary.total, summary.reused
+            )?;
+            if summary.total > 0 {
+                write!(
+                    w,
+                    " ({:.1}%)",
+                    100.0 * summary.reused as f64 / summary.total as f64
+                )?;
+            }
+            writeln!(w, "; total {} -> {}", summary.old_total, summary.total)?;
+            write!(
+                w,
+                "Data (changed files): {} different, {} reused",
+                bytes(summary.different_bytes),
+                bytes(summary.reused_bytes)
+            )?;
+            if summary.total_bytes > 0 {
+                write!(
+                    w,
+                    " ({:.1}%)",
+                    100.0 * summary.reused_bytes as f64 / summary.total_bytes as f64
+                )?;
+            }
+            writeln!(
+                w,
+                "; total {} -> {}",
+                bytes(summary.old_bytes),
+                bytes(summary.total_bytes)
+            )?;
+            writeln!(
+                w,
+                "Estimated content download: {} (excludes metadata and protocol overhead)",
+                bytes(summary.different_bytes)
+            )?;
+        }
     }
     Ok(())
 }
@@ -947,10 +1064,15 @@ fn run(cli: Cli) -> Result<()> {
                 },
             )
         }
-        Command::Diff { store, from, to } => {
+        Command::Diff {
+            store,
+            from,
+            to,
+            verbose,
+        } => {
             let mut store = Store::new(here(store))?;
             let _guard = store.writer_lock()?;
-            print_diff(&out, &mut store, from, to)
+            print_diff(&out, &mut store, from, to, verbose)
         }
         Command::Gc { store, apply } => store::gc(&Store::open(here(store))?, apply, &out),
         Command::Tree {

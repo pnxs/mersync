@@ -548,6 +548,100 @@ fn named_versions_dates_targets_and_gc() {
     assert_eq!(json(cwd, &["store", "status", "repo"])["latest"], b);
 }
 
+#[test]
+fn verbose_diff_reports_chunk_reuse_without_reading_payloads() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    let src = cwd.join("source");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("edited"), b"AAAABBBBCCCC").unwrap();
+    fs::write(src.join("metadata"), b"AAAABBBB").unwrap();
+    fs::write(src.join("deleted"), b"CCCCDDDD").unwrap();
+    let publish = [
+        "publish",
+        "source",
+        "repo",
+        "--min-chunk",
+        "4",
+        "--max-chunk",
+        "4",
+    ];
+    let a = json(cwd, &publish)["root"].as_str().unwrap().to_owned();
+    // Insertion shifts positions; repeated old content remains reusable.
+    fs::write(src.join("edited"), b"DDDDAAAABBBBAAAACCCCEEEE").unwrap();
+    fs::set_permissions(src.join("metadata"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_file(src.join("deleted")).unwrap();
+    fs::write(src.join("added"), b"AAAAFFFF").unwrap();
+    fs::write(src.join("empty"), b"").unwrap();
+    let b = json(cwd, &publish)["root"].as_str().unwrap().to_owned();
+    let store = mersync_store::Store::open(cwd.join("repo")).unwrap();
+    mersync_testkit::overwrite(&store, mersync_core::data_id(b"AAAA"), b"xxxx");
+    let normal = json(cwd, &["diff", "repo", &a, &b]);
+    assert!(normal.get("chunk_summary").is_none());
+    assert!(
+        normal["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c.get("chunks").is_none())
+    );
+    let verbose = json(cwd, &["diff", "repo", &a, &b, "--verbose"]);
+    assert_eq!(
+        verbose["chunk_summary"],
+        serde_json::json!({
+            "old_total": 7, "total": 10, "different": 4, "reused": 6, "old_bytes": 28, "total_bytes": 40, "different_bytes": 16, "reused_bytes": 24
+        })
+    );
+    let rows = verbose["changes"].as_array().unwrap();
+    let chunks = |name| rows.iter().find(|c| c["path"] == name).unwrap()["chunks"].clone();
+    assert_eq!(
+        chunks("edited"),
+        serde_json::json!({"old_total":3,"total":6,"different":2,"reused":4, "old_bytes": 12, "total_bytes": 24, "different_bytes": 8, "reused_bytes": 16})
+    );
+    assert_eq!(
+        chunks("metadata"),
+        serde_json::json!({"old_total":2,"total":2,"different":0,"reused":2, "old_bytes": 8, "total_bytes": 8, "different_bytes": 0, "reused_bytes": 8})
+    );
+    assert_eq!(
+        chunks("added"),
+        serde_json::json!({"old_total":0,"total":2,"different":2,"reused":0, "old_bytes": 0, "total_bytes": 8, "different_bytes": 8, "reused_bytes": 0})
+    );
+    assert_eq!(
+        chunks("deleted"),
+        serde_json::json!({"old_total":2,"total":0,"different":0,"reused":0, "old_bytes": 8, "total_bytes": 0, "different_bytes": 0, "reused_bytes": 0})
+    );
+    assert_eq!(
+        chunks("empty"),
+        serde_json::json!({"old_total":0,"total":0,"different":0,"reused":0, "old_bytes": 0, "total_bytes": 0, "different_bytes": 0, "reused_bytes": 0})
+    );
+    let text = mersync(cwd, &["diff", "repo", &a, &b, "-v"]);
+    assert!(
+        text.contains("~ edited  [chunks: 2/6 different, 4 reused (66.7%); total 3 -> 6]"),
+        "{text}"
+    );
+    assert!(text.contains("- deleted  [chunks: 2 removed; total 2 -> 0]"));
+    assert!(
+        text.ends_with(
+            "5 changes\nChunks (changed files): 4/10 different, 6 reused (60.0%); total 7 -> 10\nData (changed files): 16 B different, 24 B reused (60.0%); total 28 B -> 40 B\nEstimated content download: 16 B (excludes metadata and protocol overhead)\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("NaN"));
+    assert!(mersync(cwd, &["--quiet", "diff", "repo", &a, &b, "-v"]).is_empty());
+    assert_eq!(
+        json(cwd, &["diff", "repo", &b, &b, "-v"])["changes"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        json(cwd, &["diff", "repo", &b, &b, "-v"])["chunk_summary"],
+        serde_json::json!({"old_total": 0, "total": 0, "different": 0, "reused": 0, "old_bytes": 0, "total_bytes": 0, "different_bytes": 0, "reused_bytes": 0})
+    );
+    assert_eq!(
+        mersync(cwd, &["diff", "repo", &b, &b, "-v"]),
+        "0 changes\nChunks (changed files): 0/0 different, 0 reused; total 0 -> 0\nData (changed files): 0 B different, 0 B reused; total 0 B -> 0 B\nEstimated content download: 0 B (excludes metadata and protocol overhead)\n"
+    );
+}
 
 #[test]
 fn store_tag_accepts_a_positional_version() {
@@ -597,4 +691,39 @@ fn store_tag_accepts_a_positional_version() {
     let refs = json(cwd, &["store", "refs", "repo"]);
     assert_eq!(refs["refs"].as_array().unwrap().len(), 4);
     assert_eq!(json(cwd, &["store", "status", "repo"])["latest"], latest);
+}
+
+#[test]
+fn verbose_diff_weights_transfer_by_chunk_lengths() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    fs::create_dir(cwd.join("source")).unwrap();
+    fs::write(cwd.join("source/file"), b"AAAA").unwrap();
+    let publish = [
+        "publish",
+        "source",
+        "repo",
+        "--min-chunk",
+        "4",
+        "--max-chunk",
+        "4",
+    ];
+    let a = json(cwd, &publish)["root"].as_str().unwrap().to_owned();
+    fs::write(cwd.join("source/file"), b"AAAAZ").unwrap();
+    let b = json(cwd, &publish)["root"].as_str().unwrap().to_owned();
+    let report = json(cwd, &["diff", "repo", &a, &b, "-v"]);
+    assert_eq!(
+        report["chunk_summary"],
+        serde_json::json!({
+            "old_total": 1, "total": 2, "different": 1, "reused": 1,
+            "old_bytes": 4, "total_bytes": 5, "different_bytes": 1, "reused_bytes": 4
+        })
+    );
+    assert_eq!(report["changes"][0]["chunks"], report["chunk_summary"]);
+    let text = mersync(cwd, &["diff", "repo", &a, &b, "-v"]);
+    assert!(
+        text.contains("Data (changed files): 1 B different, 4 B reused (80.0%); total 4 B -> 5 B"),
+        "{text}"
+    );
+    assert!(text.contains("Estimated content download: 1 B"));
 }
