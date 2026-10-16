@@ -199,6 +199,12 @@ $ mersync store untag ./repo stable          # preview
 $ mersync store untag ./repo stable --apply
 ```
 
+Inside a clone, `mersync store versions` and `mersync store refs` use the source URL, HTTP permission, and authentication saved in the nearest `.mersync/config.json`. Discovery also works from subdirectories and with `-C`. Supply `--url URL` (or a positional URL) to query another source, with its own authentication options and `--allow-http` if needed. Explicit local paths remain supported.
+
+Remote listing reads the public `v1/refs/catalog.json`, maintained when publishing or changing references and retention. For stores created by older versions, run `mersync store reindex DIR` on the publisher once to generate it. Listing queries the source's current versions without syncing the clone.
+
+Other store commands can omit the path when the configured URL is `file://`; store management still requires local filesystem access. Use `mersync store tag NAME [--target HASH_OR_NAME]` with a configured local store; the explicit-path syntax remains available.
+
 `store tag DIR NAME [HASH_OR_NAME]` creates a name for a given snapshot hash or existing named version; omitting the version defaults to `latest`. Names use 1–128 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. `latest`, `indexes`, and snapshot hashes are reserved. Names are immutable: an existing name is rejected even if its target is unchanged. Delete it explicitly before reusing it.
 
 Each named ref contains `name`, `snapshot`, and `created_at` (UTC RFC 3339). The date records creation of the name, not the original snapshot. Multiple names can point to the same snapshot with different dates; old unnamed snapshots have no inferred date. `store refs --json` exposes this metadata, and `store versions` includes it alongside root hashes. `clone`, `sync`, and `export --target` accept names as well as hashes and resolve them once per operation.

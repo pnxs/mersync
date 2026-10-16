@@ -12,6 +12,26 @@ pub struct NamedRef {
     pub created_at: String,
 }
 
+/// Public catalog for listing versions without server directory listings.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefCatalog {
+    pub latest: Option<Id>,
+    pub retained: Vec<Id>,
+    pub refs: Vec<NamedRef>,
+}
+
+impl RefCatalog {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let catalog: Self = serde_json::from_slice(bytes).or_invalid()?;
+        for reference in &catalog.refs {
+            validate_ref_name(&reference.name)?;
+            humantime::parse_rfc3339(&reference.created_at).or_invalid()?;
+        }
+        Ok(catalog)
+    }
+}
+
 /// A single safe URL/path component, distinct from special targets and hash IDs.
 pub fn validate_ref_name(name: &str) -> Result<()> {
     if name.is_empty()
@@ -44,6 +64,23 @@ impl NamedRef {
 }
 
 impl Store {
+    /// Refresh the public catalog while holding the writer lock.
+    pub fn write_ref_catalog(&self) -> Result<()> {
+        let catalog = RefCatalog {
+            latest: if self.has_latest() {
+                Some(self.latest()?)
+            } else {
+                None
+            },
+            retained: self.retained()?,
+            refs: self.named_refs()?,
+        };
+        atomic_write(
+            &self.root.join("v1/refs/catalog.json"),
+            &serde_json::to_vec(&catalog).or_invalid()?,
+        )
+    }
+
     pub fn named_ref(&self, name: &str) -> Result<NamedRef> {
         validate_ref_name(name)?;
         NamedRef::decode(
@@ -92,6 +129,7 @@ impl Store {
             &self.root.join("v1/refs/names").join(name),
             &serde_json::to_vec(&value).or_invalid()?,
         )?;
+        self.write_ref_catalog()?;
         Ok(value)
     }
 
@@ -114,6 +152,7 @@ impl Store {
         self.named_ref(name)?;
         let path = self.root.join("v1/refs/names").join(name);
         remove_if_present(&path)?;
-        sync_dir(path.parent().unwrap())
+        sync_dir(path.parent().unwrap())?;
+        self.write_ref_catalog()
     }
 }

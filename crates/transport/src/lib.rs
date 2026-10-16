@@ -283,6 +283,13 @@ pub struct UrlSource {
 }
 
 impl UrlSource {
+    /// Fetch the public version catalog with the same authentication as sync.
+    pub fn ref_catalog(&mut self) -> Result<mersync_store::RefCatalog> {
+        let bytes = self.fetch("v1/refs/catalog.json", 16 * 1024 * 1024, None, Class::Metadata)?
+            .ok_or_else(|| invalid("store has no version catalog; run `mersync store reindex STORE` on the publisher"))?;
+        mersync_store::RefCatalog::decode(&bytes)
+    }
+
     /// Resolve a public named reference once; callers pin the returned snapshot.
     pub fn named_target(&mut self, name: &str) -> Result<Id> {
         mersync_store::validate_ref_name(name)?;

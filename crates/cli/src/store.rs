@@ -100,24 +100,41 @@ fn config_output(out: &Output, store: &Store) -> Result<()> {
         config.max_depth.map_or("unlimited".into(), |n| n.to_string()), config.verify_existing))
 }
 
+#[derive(Args)]
+pub struct ReadSource {
+    /// Local store path or source URL; defaults to .mersync/config.json.
+    store: Option<PathBuf>,
+    /// Override the configured source URL.
+    #[arg(long, conflicts_with = "store")]
+    url: Option<String>,
+    /// Permit plain HTTP for an explicitly supplied URL.
+    #[arg(long)]
+    allow_http: bool,
+    #[command(flatten)]
+    auth: super::auth::AuthOptions,
+}
+
 #[derive(Subcommand)]
+#[command(
+    after_help = "Omit STORE to use the source configured in the nearest .mersync directory. Versions and refs also accept HTTP(S) URLs; store mutations require a local store. Explicit paths override configuration. For tags, use NAME [--target VERSION] or STORE NAME [VERSION]."
+)]
 pub enum Command {
     /// Create an empty store with persistent publication defaults.
     Init {
-        store: PathBuf,
+        store: Option<PathBuf>,
         #[command(flatten)]
         options: ConfigOptions,
     },
     /// Show or update persistent publication defaults.
     Config {
-        store: PathBuf,
+        store: Option<PathBuf>,
         #[command(flatten)]
         options: ConfigOptions,
     },
     /// Publish a quiesced source directory into a store.
     Publish {
         source: PathBuf,
-        store: PathBuf,
+        store: Option<PathBuf>,
         /// Create a named version with a UTC creation timestamp.
         #[arg(long)]
         name: Option<String>,
@@ -126,39 +143,51 @@ pub enum Command {
     },
 
     /// Build selective HTTP lookup pages for an existing store.
-    Reindex { store: PathBuf },
+    Reindex { store: Option<PathBuf> },
     /// List named refs and their creation dates.
-    Refs { store: PathBuf },
+    Refs {
+        #[command(flatten)]
+        source: ReadSource,
+    },
     /// Create a named version, protecting its snapshot from cleanup.
     Tag {
-        store: PathBuf,
-        name: String,
+        store: Option<PathBuf>,
+        name: Option<String>,
         /// Snapshot hash, existing name, or latest [default: latest].
         version: Option<String>,
+        /// Snapshot hash or name when tagging the configured store.
+        #[arg(long, conflicts_with = "version")]
+        target: Option<String>,
     },
     /// Delete a named ref (preview unless --apply); hash retention is independent.
+    #[command(allow_missing_positional = true)]
     Untag {
-        store: PathBuf,
+        store: Option<PathBuf>,
         name: String,
         #[arg(long)]
         apply: bool,
     },
     /// Show latest snapshot, retention, indexed size, and pending downloads.
-    Status { store: PathBuf },
+    Status { store: Option<PathBuf> },
     /// List protected snapshots, root hashes, names and creation dates (latest first).
-    Versions { store: PathBuf },
+    Versions {
+        #[command(flatten)]
+        source: ReadSource,
+    },
     /// Protect a snapshot from cleanup again, before its objects are collected.
-    Retain { store: PathBuf, hash: Id },
+    #[command(allow_missing_positional = true)]
+    Retain { store: Option<PathBuf>, hash: Id },
     /// Release an old snapshot for cleanup (preview unless --apply).
+    #[command(allow_missing_positional = true)]
     Forget {
-        store: PathBuf,
+        store: Option<PathBuf>,
         hash: Id,
         #[arg(long)]
         apply: bool,
     },
     /// Remove unreachable objects and compact packs (preview unless --apply).
     Gc {
-        store: PathBuf,
+        store: Option<PathBuf>,
         #[arg(long)]
         apply: bool,
     },
@@ -186,7 +215,51 @@ pub fn gc(store: &Store, apply: bool, out: &Output) -> Result<()> {
 
 pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
     let started = Instant::now();
-    let here = |path: PathBuf| cwd.join(path);
+    let command = match command {
+        Command::Versions { source } => return read_source(source, true, out, cwd),
+        Command::Refs { source } => return read_source(source, false, out, cwd),
+        command => command,
+    };
+    let here = |path: Option<PathBuf>| -> Result<PathBuf> {
+        if let Some(path) = path {
+            return Ok(cwd.join(path));
+        }
+        let dir = super::Workdir::find(cwd)?;
+        let url = dir.config.url.as_deref().ok_or_else(|| {
+            invalid("no store configured; specify a store path or run `mersync init --url URL`")
+        })?;
+        let url = url::Url::parse(url).or_invalid()?;
+        if url.scheme() != "file" {
+            return Err(invalid(
+                "store commands require a local store; specify a store path (the configured URL is not file://)",
+            ));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(invalid("store URL must not contain query or fragment"));
+        }
+        url.to_file_path()
+            .map_err(|_| invalid("store URL must specify a local absolute directory path"))
+    };
+    // A single tag argument is the name in the configured store. Keep the
+    // existing STORE NAME [VERSION] syntax when multiple arguments are given.
+    let command = match command {
+        Command::Tag {
+            store: Some(name),
+            name: None,
+            version,
+            target,
+        } => Command::Tag {
+            store: None,
+            name: Some(
+                name.into_os_string()
+                    .into_string()
+                    .map_err(|_| invalid("invalid ref name"))?,
+            ),
+            version,
+            target,
+        },
+        other => other,
+    };
     if let Command::Publish {
         source,
         store,
@@ -194,7 +267,7 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
         options,
     } = command
     {
-        let (source, store_path) = (here(source), here(store));
+        let (source, store_path) = (cwd.join(source), here(store)?);
         let store = Store::new(&store_path)?;
         let config = options.apply(store.config().clone())?;
         let store = store.with_config(config.clone())?;
@@ -221,7 +294,7 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
         );
     }
     if let Command::Init { store, options } = command {
-        let path = here(store);
+        let path = here(store)?;
         let config = options.apply(StoreConfig::default())?;
         let _guard = mersync_store::lock(&path.join("private"))?;
         if path.join(INDEX_LIST).exists() || path.join(STORE_CONFIG).exists() {
@@ -231,10 +304,11 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
         }
         let mut store = Store::new(&path)?;
         store.save_config(config)?;
+        store.write_ref_catalog()?;
         return config_output(out, &store);
     }
     if let Command::Config { store, options } = command {
-        let mut store = Store::open(here(store))?;
+        let mut store = Store::open(here(store)?)?;
         let _guard = store.writer_lock()?;
         if options.has_updates() {
             let config = options.apply(store.config().clone())?;
@@ -243,18 +317,20 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
         return config_output(out, &store);
     }
     let path = match &command {
-        Command::Publish { .. } | Command::Init { .. } | Command::Config { .. } => unreachable!(),
+        Command::Publish { .. }
+        | Command::Init { .. }
+        | Command::Config { .. }
+        | Command::Versions { .. }
+        | Command::Refs { .. } => unreachable!(),
         Command::Reindex { store }
-        | Command::Refs { store }
         | Command::Tag { store, .. }
         | Command::Untag { store, .. }
         | Command::Status { store }
-        | Command::Versions { store }
         | Command::Retain { store, .. }
         | Command::Forget { store, .. }
         | Command::Gc { store, .. } => store,
     };
-    let store = Store::open(cwd.join(path))?;
+    let store = Store::open(here(path.clone())?)?;
     if let Command::Gc { apply, .. } = command {
         return gc(&store, apply, out);
     }
@@ -271,21 +347,20 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
     match command {
         Command::Reindex { .. } => {
             let root = store.rebuild_lookup()?;
+            store.write_ref_catalog()?;
             out.emit(json!({"lookup": root}), || {
                 format!("Built selective lookup {root}.\n")
             })
         }
-        Command::Refs { .. } => out.emit(json!({"refs": refs}), || {
-            if refs.is_empty() {
-                return "No named refs.\n".into();
-            }
-            refs.iter()
-                .map(|r| format!("{}  {}  {}\n", r.name, r.snapshot, r.created_at))
-                .collect()
-        }),
-        Command::Tag { name, version, .. } => {
+        Command::Tag {
+            name,
+            version,
+            target,
+            ..
+        } => {
+            let name = name.ok_or_else(|| invalid("a ref name is required"))?;
             store.check_new_ref(&name)?;
-            let target = version.unwrap_or_else(|| "latest".into());
+            let target = target.or(version).unwrap_or_else(|| "latest".into());
             let id = if target == "latest" {
                 store.latest()?
             } else if let Ok(id) = target.parse::<Id>() {
@@ -330,36 +405,6 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
                     bytes(size), if pending { "yes (cleanup blocked)" } else { "no" })
             })
         }
-        Command::Versions { .. } => {
-            let mut ids = retained.clone();
-            ids.extend(refs.iter().map(|r| r.snapshot));
-            if let Some(id) = latest {
-                ids.push(id);
-            }
-            ids.sort();
-            ids.dedup();
-            ids.sort_by_key(|id| (Some(*id) != latest, *id));
-            let mut rows = Vec::new();
-            let mut text = String::new();
-            for id in ids {
-                let root = snapshot_root(&store, id)?;
-                let is_latest = Some(id) == latest;
-                let names: Vec<_> = refs.iter().filter(|r| r.snapshot == id).collect();
-                for r in &names {
-                    text += &format!("{}  created {}\n", r.name, r.created_at);
-                }
-                rows.push(json!({"snapshot": id, "root": root, "latest": is_latest,
-                    "refs": names, "retained": retained.contains(&id)}));
-                text += &format!(
-                    "{id}{}\n  root {root}\n",
-                    if is_latest { " (latest)" } else { "" }
-                );
-            }
-            if rows.is_empty() {
-                text = "No published snapshots.\n".into();
-            }
-            out.emit(json!({"versions": rows}), || text)
-        }
         Command::Retain { hash, .. } => {
             snapshot_root(&store, hash)?;
             // Validate reachability before protecting a previously released version.
@@ -389,7 +434,9 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
                 else { format!("Would release snapshot {hash}; run again with --apply. Objects remain until garbage collection.\n") }
             })
         }
-        Command::Gc { .. }
+        Command::Versions { .. }
+        | Command::Refs { .. }
+        | Command::Gc { .. }
         | Command::Publish { .. }
         | Command::Init { .. }
         | Command::Config { .. } => unreachable!(),
@@ -400,5 +447,124 @@ fn snapshot_root(store: &Store, id: Id) -> Result<Id> {
     match store.object(id)? {
         Object::Snapshot { root, .. } => Ok(root),
         _ => Err(invalid(format!("{id} is not a snapshot"))),
+    }
+}
+
+fn list_refs(out: &Output, refs: &[mersync_store::NamedRef]) -> Result<()> {
+    out.emit(json!({"refs": refs}), || {
+        if refs.is_empty() {
+            return "No named refs.\n".into();
+        }
+        refs.iter()
+            .map(|r| format!("{}  {}  {}\n", r.name, r.snapshot, r.created_at))
+            .collect()
+    })
+}
+
+fn list_versions(
+    out: &Output,
+    latest: Option<Id>,
+    retained: Vec<Id>,
+    refs: Vec<mersync_store::NamedRef>,
+    mut root_of: impl FnMut(Id) -> Result<Id>,
+) -> Result<()> {
+    let mut ids = retained.clone();
+    ids.extend(refs.iter().map(|r| r.snapshot));
+    if let Some(id) = latest {
+        ids.push(id);
+    }
+    ids.sort();
+    ids.dedup();
+    ids.sort_by_key(|id| (Some(*id) != latest, *id));
+    let mut rows = Vec::new();
+    let mut text = String::new();
+    for id in ids {
+        let root = root_of(id)?;
+        let is_latest = Some(id) == latest;
+        let names: Vec<_> = refs.iter().filter(|r| r.snapshot == id).collect();
+        for r in &names {
+            text += &format!("{}  created {}\n", r.name, r.created_at);
+        }
+        rows.push(json!({"snapshot": id, "root": root, "latest": is_latest,
+                    "refs": names, "retained": retained.contains(&id)}));
+        text += &format!(
+            "{id}{}\n  root {root}\n",
+            if is_latest { " (latest)" } else { "" }
+        );
+    }
+    if rows.is_empty() {
+        text = "No published snapshots.\n".into();
+    }
+    out.emit(json!({"versions": rows}), || text)
+}
+
+fn read_source(options: ReadSource, versions: bool, out: &Output, cwd: &Path) -> Result<()> {
+    use mersync_transport::Source;
+    let explicit = options.url.or_else(|| {
+        options
+            .store
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .filter(|p| p.contains("://"))
+            .map(str::to_owned)
+    });
+    if explicit.is_none() {
+        if let Some(path) = options.store {
+            let store = Store::open(cwd.join(path))?;
+            let _guard = store.writer_lock()?;
+            let refs = store.named_refs()?;
+            return if versions {
+                list_versions(
+                    out,
+                    if store.has_latest() {
+                        Some(store.latest()?)
+                    } else {
+                        None
+                    },
+                    store.retained()?,
+                    refs,
+                    |id| snapshot_root(&store, id),
+                )
+            } else {
+                list_refs(out, &refs)
+            };
+        }
+    }
+    // Explicit URLs use only explicitly supplied credentials. Implicit sources
+    // inherit the clone's URL, HTTP permission, and authentication together.
+    let temporary;
+    let mut source = if let Some(url) = explicit {
+        temporary = tempfile::tempdir()?;
+        mersync_transport::UrlSource::with_auth(
+            &url,
+            Store::metadata(temporary.path())?,
+            options.allow_http,
+            &options.auth.resolve(cwd)?.unwrap_or_default(),
+        )?
+    } else {
+        let mut dir = super::Workdir::find(cwd)?;
+        if options.allow_http {
+            dir.config.allow_http = true;
+        }
+        if let Some(auth) = options.auth.resolve(cwd)? {
+            dir.config.auth = auth;
+        }
+        dir.source()?
+    };
+    let _guard = source.cache.writer_lock()?;
+    let catalog = source.ref_catalog()?;
+    if versions {
+        list_versions(
+            out,
+            catalog.latest,
+            catalog.retained,
+            catalog.refs,
+            |id| match source.object(id)? {
+                Object::Snapshot { root, .. } => Ok(root),
+                _ => Err(invalid(format!("{id} is not a snapshot"))),
+            },
+        )
+    } else {
+        list_refs(out, &catalog.refs)
     }
 }

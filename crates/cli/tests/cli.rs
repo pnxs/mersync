@@ -382,6 +382,58 @@ fn http_sync_discovers_the_directory_from_subdirectories() {
     assert_eq!(empty["url"], url.as_str());
     let first = mersync(&output, &["sync", "--target", "release-1"]);
     let second = json(&output.join("sub"), &["sync"]);
+    let versions = json(&output, &["store", "versions"]);
+    assert_eq!(versions["versions"][0]["snapshot"], root);
+    assert_eq!(versions["versions"][0]["refs"][0]["name"], "release-1");
+    assert_eq!(
+        json(cwd, &["-C", "installed/sub", "store", "versions"]),
+        versions
+    );
+    assert_eq!(
+        json(cwd, &["store", "versions", "--url", &url, "--allow-http"]),
+        versions
+    );
+    assert_eq!(
+        json(cwd, &["store", "versions", &url, "--allow-http"]),
+        versions
+    );
+    assert_eq!(
+        json(&output, &["store", "refs"])["refs"][0]["name"],
+        "release-1"
+    );
+    // An explicit source overrides the configured URL.
+    mersync(cwd, &["store", "init", "another"]);
+    let another = file_url(&cwd.join("another"));
+    assert_eq!(
+        json(&output, &["store", "versions", "--url", &another])["versions"],
+        serde_json::json!([])
+    );
+    // Catalog updates are visible without syncing the working tree again.
+    fs::write(src.join("hello"), b"updated").unwrap();
+    let newer = json(cwd, &["store", "publish", "source", "repo"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        json(&output, &["store", "versions"])["versions"][0]["snapshot"],
+        newer
+    );
+    mersync(cwd, &["store", "forget", "repo", &root, "--apply"]);
+    mersync(cwd, &["store", "untag", "repo", "release-1", "--apply"]);
+    assert_eq!(
+        json(&output, &["store", "versions"])["versions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    fs::remove_file(cwd.join("repo/v1/refs/catalog.json")).unwrap();
+    assert!(fails(&output, &["store", "versions"]).contains("store reindex"));
+    mersync(cwd, &["store", "reindex", "repo"]);
+    assert_eq!(
+        json(&output, &["store", "versions"])["versions"][0]["snapshot"],
+        newer
+    );
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
     assert!(first.contains("downloaded in"), "{first}");
@@ -704,7 +756,7 @@ fn store_tag_accepts_a_positional_version() {
                 "latest"
             ]
         )
-        .contains("unexpected argument")
+        .contains("cannot be used with")
     );
     fails(cwd, &["store", "tag", "repo", "invalid", "missing-version"]);
     let refs = json(cwd, &["store", "refs", "repo"]);
@@ -947,29 +999,31 @@ fn environment_credentials_are_loaded_on_access_and_redacted_from_trace() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let worker = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut request = String::new();
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                break;
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
             }
-            request.push_str(&line);
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer rotated-private-token")
+            );
+            write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
         }
-        assert!(
-            request
-                .to_ascii_lowercase()
-                .contains("authorization: bearer rotated-private-token")
-        );
-        write!(
-            stream,
-            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
     });
     let t = tempfile::tempdir().unwrap();
     let init = Command::new(env!("CARGO_BIN_EXE_mersync"))
@@ -994,20 +1048,76 @@ fn environment_credentials_are_loaded_on_access_and_redacted_from_trace() {
     let config = fs::read_to_string(t.path().join("copy/.mersync/config.json")).unwrap();
     assert!(config.contains("MERSYNC_TEST_AUTH_TOKEN"));
     assert!(!config.contains("initial-private-token"));
-    let sync = Command::new(env!("CARGO_BIN_EXE_mersync"))
-        .current_dir(t.path().join("copy"))
-        .env("MERSYNC_TEST_AUTH_TOKEN", "rotated-private-token")
-        .args(["--debug=trace", "sync"])
-        .output()
-        .unwrap();
-    assert!(!sync.status.success());
-    let log = format!(
-        "{}{}",
-        String::from_utf8_lossy(&sync.stdout),
-        String::from_utf8_lossy(&sync.stderr)
-    );
-    assert!(log.contains("401"), "{log}");
-    assert!(!log.contains("rotated-private-token"));
-    assert!(!log.contains("initial-private-token"));
+    for args in [
+        vec!["--debug=trace", "sync"],
+        vec!["--debug=trace", "store", "versions"],
+    ] {
+        let sync = Command::new(env!("CARGO_BIN_EXE_mersync"))
+            .current_dir(t.path().join("copy"))
+            .env("MERSYNC_TEST_AUTH_TOKEN", "rotated-private-token")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!sync.status.success());
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&sync.stdout),
+            String::from_utf8_lossy(&sync.stderr)
+        );
+        assert!(log.contains("401"), "{log}");
+        assert!(!log.contains("rotated-private-token"));
+        assert!(!log.contains("initial-private-token"));
+    }
     worker.join().unwrap();
+}
+
+#[test]
+fn store_commands_discover_the_configured_local_store() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    fs::create_dir(cwd.join("source")).unwrap();
+    fs::write(cwd.join("source/file"), b"data").unwrap();
+    mersync(
+        cwd,
+        &["store", "init", "repo with spaces", "--mask-bits", "12"],
+    );
+    let url = file_url(&cwd.join("repo with spaces"));
+    mersync(cwd, &["init", "work", "--url", &url]);
+    let work = cwd.join("work");
+    fs::create_dir(work.join("nested")).unwrap();
+    assert_eq!(json(&work, &["store", "config"])["config"]["mask_bits"], 12);
+    mersync(&work, &["store", "config", "--mask-bits", "13"]);
+    let id = json(&work, &["store", "publish", "../source"])["root"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        json(&work.join("nested"), &["store", "status"])["latest"],
+        id
+    );
+    assert_eq!(
+        json(cwd, &["-C", "work/nested", "store", "config"])["config"]["mask_bits"],
+        13
+    );
+    mersync(&work, &["store", "tag", "stable", "--target", &id]);
+    assert_eq!(json(&work, &["store", "refs"])["refs"][0]["name"], "stable");
+    mersync(&work, &["store", "untag", "stable", "--apply"]);
+    mersync(&work, &["store", "retain", &id]);
+    assert!(fails(&work, &["store", "forget", &id]).contains("latest"));
+    mersync(&work, &["store", "versions"]);
+    mersync(&work, &["store", "reindex"]);
+    mersync(&work, &["store", "gc"]);
+    mersync(cwd, &["store", "init", "other"]);
+    assert!(json(&work, &["store", "status", "../other"])["latest"].is_null());
+    assert!(fails(cwd, &["store", "status"]).contains("not inside a mersync directory"));
+    mersync(cwd, &["init", "empty"]);
+    assert!(fails(&cwd.join("empty"), &["store", "status"]).contains("no store configured"));
+    mersync(
+        cwd,
+        &["init", "remote", "--url", "https://example.com/store"],
+    );
+    assert!(fails(&cwd.join("remote"), &["store", "status"]).contains("require a local store"));
+    fs::write(work.join(".mersync/config.json"), b"invalid").unwrap();
+    assert!(json(&work, &["store", "status", "../other"])["latest"].is_null());
+    fails(&work, &["store", "status"]);
 }

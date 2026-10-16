@@ -19,7 +19,7 @@ pub use pack::{
     INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, PackIndex, encode_index, index_id,
     pack_url, parse_index, parse_list,
 };
-pub use refs::{NamedRef, validate_ref_name};
+pub use refs::{NamedRef, RefCatalog, validate_ref_name};
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Generate a temporary-name suffix from the process ID, timestamp, and process-local counter.
@@ -400,7 +400,8 @@ impl Store {
             return Err(invalid("a metadata cache keeps roots with set_root"));
         }
         self.flush_publication()?;
-        write_ref(&self.root.join("private/retained").join(id.to_string()), id)
+        write_ref(&self.root.join("private/retained").join(id.to_string()), id)?;
+        self.write_ref_catalog()
     }
 
     /// Release a retained snapshot. The caller must hold the writer lock.
@@ -419,6 +420,7 @@ impl Store {
         if removed {
             sync_dir(path.parent().unwrap())?;
         }
+        self.write_ref_catalog()?;
         Ok(removed)
     }
 
@@ -432,7 +434,8 @@ impl Store {
     pub fn publish_ref(&self, id: Id) -> Result<()> {
         self.retain(id)?;
         self.ensure_lookup()?;
-        write_ref(&self.refs().join("latest"), id)
+        write_ref(&self.refs().join("latest"), id)?;
+        self.write_ref_catalog()
     }
 
     /// List roots protected by `retain` on a published store, or by `set_root` in a cache.
