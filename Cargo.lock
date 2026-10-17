@@ -750,6 +750,7 @@ dependencies = [
  "bytesize",
  "clap",
  "humantime",
+ "libc",
  "mersync-core",
  "mersync-publisher",
  "mersync-store",
@@ -829,6 +830,9 @@ dependencies = [
 name = "mersync-transport"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "h2",
+ "http",
  "mersync-core",
  "mersync-store",
  "mersync-testkit",
@@ -836,6 +840,8 @@ dependencies = [
  "rustls",
  "serde",
  "tempfile",
+ "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 

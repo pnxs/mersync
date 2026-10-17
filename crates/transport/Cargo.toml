@@ -16,3 +16,8 @@ tempfile.workspace = true
 [dev-dependencies]
 mersync-testkit.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+h2 = "0.4"
+http = "1"
+bytes = "1"
+tokio = { version = "1", features = ["rt", "net", "time", "sync"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

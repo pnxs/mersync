@@ -485,12 +485,9 @@ fn gc_keeps_retained_roots_and_prunes_cached_metadata() {
     };
     let lists = chunk_lists(&cache);
     assert!(lists > 0);
-    // The orphan and all chunk lists go; directories and files stay for diffs.
-    assert_eq!(
-        mersync_sync::gc::collect(&cache, false).unwrap().objects,
-        1 + lists
-    );
-    assert_eq!(chunk_lists(&cache), 0);
+    // The orphan goes; reachable chunk trees stay for subsequent partial updates.
+    assert_eq!(mersync_sync::gc::collect(&cache, false).unwrap().objects, 1);
+    assert_eq!(chunk_lists(&cache), lists);
     tree::diff(&mut cache, root, root, |_| panic!()).unwrap();
 }
 

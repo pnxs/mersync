@@ -1,4 +1,5 @@
 mod auth;
+mod progress;
 mod store;
 
 use bytesize::ByteSize;
@@ -28,6 +29,9 @@ struct Cli {
     /// Print nothing except errors.
     #[arg(short, long, global = true, conflicts_with = "json")]
     quiet: bool,
+    /// Hide periodic sync statistics, keeping the final summary.
+    #[arg(long, global = true)]
+    no_progress: bool,
     /// Print diagnostic traces to stderr: error, warn, info, debug (default) or
     /// trace. `debug` shows every HTTP request or store read; `trace` also shows
     /// each object lookup and file decision.
@@ -287,6 +291,7 @@ fn transfer(m: &Metrics) -> String {
 struct Output {
     json: bool,
     quiet: bool,
+    no_progress: bool,
 }
 
 impl Output {
@@ -309,12 +314,31 @@ impl Output {
 fn sync(out: &Output, dir: &Workdir, target: &str, started: Instant) -> Result<()> {
     let mut source = dir.source()?;
     let _guard = source.cache.writer_lock()?;
+    let stats = mersync_transport::Progress::default();
+    stats.record(mersync_transport::ProgressEvent::Phase("resolving target"));
+    source.observe_progress(stats.clone());
+    let reporter = (!out.no_progress && !out.quiet && !out.json).then(|| {
+        progress::Reporter::start(
+            stats.clone(),
+            dir.config
+                .url
+                .as_deref()
+                .is_some_and(|url| url.starts_with("file:")),
+        )
+    });
     let target = resolve_target(&mut source, target)?;
+    stats.record(mersync_transport::ProgressEvent::Phase("checking snapshot"));
     let result = mersync_sync::sync_snapshot(&mut source, target, &dir.state, &dir.output)?;
+    stats.record(mersync_transport::ProgressEvent::Phase("cache cleanup"));
     mersync_sync::gc::collect_metadata_locked(&source.cache)?;
+    if result.unchanged {
+        stats.record(mersync_transport::ProgressEvent::Changes { files: 0, bytes: 0 });
+    }
+    stats.record(mersync_transport::ProgressEvent::Phase("complete"));
+    drop(reporter);
     let m = &source.metrics;
     out.emit(
-        json!({"result": result, "http": m, "seconds": started.elapsed().as_secs_f64()}),
+        json!({"result": result, "http": m, "progress": stats.snapshot(), "seconds": started.elapsed().as_secs_f64()}),
         || {
             let path = dir.output.display();
             if result.unchanged {
@@ -328,7 +352,7 @@ fn sync(out: &Output, dir: &Workdir, target: &str, started: Instant) -> Result<(
                 "  changes   {}, {} written\n  transfer  {}\n  time      {}\n",
                 plural(result.changed_files, "file"),
                 bytes(result.bytes_written),
-                transfer(m),
+                format_args!("{} ({}/s average), {} reused locally", transfer(m), bytes((stats.snapshot().transferred_bytes() as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64), bytes(stats.snapshot().reused_bytes)),
                 elapsed(started),
             );
             s
@@ -880,6 +904,7 @@ fn run(cli: Cli) -> Result<()> {
     let out = Output {
         json: cli.json,
         quiet: cli.quiet,
+        no_progress: cli.no_progress,
     };
     let cwd = match cli.dir {
         Some(dir) => dir,
@@ -1107,7 +1132,7 @@ fn init_tracing(debug: Option<LevelFilter>, quiet: bool) {
         .with_env_filter(filter)
         .with_timer(uptime())
         .with_ansi(io::stderr().is_terminal())
-        .with_writer(io::stderr)
+        .with_writer(progress::log_writer)
         .try_init();
 }
 fn main() {

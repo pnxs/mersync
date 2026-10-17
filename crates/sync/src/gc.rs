@@ -124,7 +124,7 @@ const AFTER_GC: &str = "objects_after_gc";
 const MIN_OBJECTS: u64 = 1024;
 
 /// Mark cached metadata reachable from `id`, enforcing the traversal depth limit.
-/// Stop at missing objects and file objects; chunk lists are not retained between syncs.
+/// Stop at missing objects; retain chunk trees to reuse metadata on later updates.
 fn mark_database(
     store: &Store,
     id: Id,
@@ -138,10 +138,6 @@ fn mark_database(
         return Ok(());
     }
     let object = store.object(id)?;
-    // Chunk lists are only needed during a sync; changed files are re-chunked locally.
-    if matches!(object, Object::File { .. }) {
-        return Ok(());
-    }
     for child in object.children() {
         mark_database(store, child, live, depth + 1)?;
     }

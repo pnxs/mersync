@@ -500,6 +500,7 @@ pub fn chunks(
         let mut count = 0u64;
         match source.object(id)? {
             Object::ChunkListNode { leaves, branches } => {
+                source.prefetch(&branches.iter().map(|b| b.id).collect::<Vec<_>>());
                 for c in leaves {
                     emit(source, c.id, c.length)?;
                     total = total

@@ -1,5 +1,8 @@
 mod auth;
+mod progress;
+mod ranges;
 pub use auth::AuthConfig;
+pub use progress::{Progress, ProgressEvent, ProgressSnapshot};
 
 use mersync_core::{Id, MAX_CHUNK, MAX_METADATA, Object, OrInvalid, Result, data_id, invalid};
 use mersync_store::{
@@ -7,7 +10,7 @@ use mersync_store::{
     open_nofollow, pack_url, parse_index, parse_list, parse_ref,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::Read,
     os::unix::fs::FileExt,
     time::Duration,
@@ -24,6 +27,10 @@ pub enum TransferMode {
 
 pub trait Source {
     fn object(&mut self, id: Id) -> Result<Object>;
+    /// Verified local metadata only; never trigger a network read.
+    fn cached_object(&mut self, _id: Id) -> Result<Option<Object>> {
+        Ok(None)
+    }
     fn data(&mut self, id: Id, length: u64) -> Result<Vec<u8>>;
     /// Fetch several verified chunks, in request order. Sources may coalesce requests.
     fn data_many(&mut self, wanted: &[(Id, u64)]) -> Result<Vec<Vec<u8>>> {
@@ -48,6 +55,7 @@ pub trait Source {
         Ok(())
     }
     fn reused_data(&mut self) {}
+    fn progress(&mut self, _event: ProgressEvent) {}
 }
 
 impl Source for Store {
@@ -74,15 +82,30 @@ impl Source for Store {
 #[derive(Default, Clone, Debug, serde::Serialize)]
 pub struct Metrics {
     pub requests: u64,
+    /// Largest number of requests scheduled concurrently.
+    pub max_in_flight: u64,
     pub metadata_bytes: u64,
     pub chunk_bytes: u64,
     /// Speculative ranges and cold-sync blocks containing metadata and/or chunks.
     pub prefetch_bytes: u64,
     pub objects_reused: u64,
+    #[serde(skip)]
+    progress: Option<Progress>,
 }
 
 impl Metrics {
+    fn merge(&mut self, other: Self) {
+        self.requests += other.requests;
+        self.metadata_bytes += other.metadata_bytes;
+        self.chunk_bytes += other.chunk_bytes;
+        self.prefetch_bytes += other.prefetch_bytes;
+        self.max_in_flight = self.max_in_flight.max(other.max_in_flight);
+    }
+
     fn add(&mut self, bytes: usize, class: Class) {
+        if let Some(progress) = &self.progress {
+            progress.transfer(bytes, class);
+        }
         *match class {
             Class::Metadata => &mut self.metadata_bytes,
             Class::Chunk => &mut self.chunk_bytes,
@@ -266,6 +289,8 @@ struct PackWindow {
     bytes: Vec<u8>,
 }
 
+type FetchRequest = (String, usize, Option<(u64, u64)>);
+
 pub struct UrlSource {
     bulk: bool,
     read_ahead: bool,
@@ -283,6 +308,11 @@ pub struct UrlSource {
 }
 
 impl UrlSource {
+    /// Attach live counters shared with network workers.
+    pub fn observe_progress(&mut self, progress: Progress) {
+        self.metrics.progress = Some(progress);
+    }
+
     /// Fetch the public version catalog with the same authentication as sync.
     pub fn ref_catalog(&mut self) -> Result<mersync_store::RefCatalog> {
         let bytes = self.fetch("v1/refs/catalog.json", 16 * 1024 * 1024, None, Class::Metadata)?
@@ -332,10 +362,33 @@ impl UrlSource {
         range: Option<(u64, u64)>,
         class: Class,
     ) -> Result<Option<Vec<u8>>> {
+        Self::fetch_from(&self.backend, &mut self.metrics, path, limit, range, class)
+    }
+
+    fn fetch_from(
+        backend: &Backend,
+        metrics: &mut Metrics,
+        path: &str,
+        limit: usize,
+        range: Option<(u64, u64)>,
+        class: Class,
+    ) -> Result<Option<Vec<u8>>> {
+        Self::fetch_request(backend, metrics, path, limit, range, class, &[])
+    }
+
+    fn fetch_request(
+        backend: &Backend,
+        metrics: &mut Metrics,
+        path: &str,
+        limit: usize,
+        range: Option<(u64, u64)>,
+        class: Class,
+        multi: &[(u64, u64)],
+    ) -> Result<Option<Vec<u8>>> {
         if range.is_some_and(|(_, n)| n > limit as u64) {
             return Err(invalid("oversized source range"));
         }
-        if let Backend::File { root } = &self.backend {
+        if let Backend::File { root } = backend {
             let path = root.join(path);
             match std::fs::symlink_metadata(path.parent().unwrap()) {
                 Ok(m) if m.is_dir() => {}
@@ -363,7 +416,7 @@ impl UrlSource {
                     b
                 }
             };
-            self.metrics.add(b.len(), class);
+            metrics.add(b.len(), class);
             tracing::debug!(
                 "read {} [{}] -> {} bytes ({class})",
                 path.display(),
@@ -376,15 +429,31 @@ impl UrlSource {
             base,
             client,
             credentials,
-        } = &self.backend
+        } = backend
         else {
             unreachable!()
         };
         let url = base.join(path).or_invalid()?;
         let limit = range.map_or(limit as u64, |(_, n)| n);
+        let description = if multi.is_empty() {
+            describe_range(range)
+        } else {
+            format!(
+                "bytes={}",
+                multi
+                    .iter()
+                    .map(|&(a, n)| format!("{a}-{}", a + n - 1))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
         let mut last = String::new();
         for attempt in 0..4u64 {
-            self.metrics.requests += 1;
+            metrics.requests += 1;
+            if let Some(progress) = &metrics.progress {
+                progress.request();
+            }
+            metrics.max_in_flight = metrics.max_in_flight.max(1);
             let started = std::time::Instant::now();
             let mut request = client
                 .get(url.clone())
@@ -401,12 +470,29 @@ impl UrlSource {
                     format!("bytes={offset}-{}", offset + length - 1),
                 );
             }
+            if !multi.is_empty() {
+                let value = multi
+                    .iter()
+                    .map(|&(a, n)| format!("{a}-{}", a + n - 1))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                request = request.header(reqwest::header::RANGE, format!("bytes={value}"));
+            }
             match request.send() {
                 Ok(response) => {
                     let status = response.status();
+                    let protocol = response.version();
                     if status == reqwest::StatusCode::NOT_FOUND {
-                        tracing::debug!("GET {url} [{}] -> 404", describe_range(range));
+                        tracing::debug!("GET {url} [{description}] -> 404");
                         return Ok(None);
+                    }
+                    if !multi.is_empty() && matches!(status.as_u16(), 200 | 400 | 416 | 501) {
+                        tracing::debug!(
+                            "multi-range unsupported ({status}); retrying separate ranges"
+                        );
+                        // Drop an ignored/unimplemented response without downloading a pack.
+                        drop(response);
+                        return Self::fetch_separate(backend, metrics, path, multi, class);
                     }
                     if range.is_some() && status == reqwest::StatusCode::OK {
                         return Err(invalid(format!(
@@ -414,14 +500,38 @@ impl UrlSource {
                         )));
                     }
                     if status.is_success() {
+                        let content_type = response
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        if !multi.is_empty()
+                            && !content_type
+                                .to_ascii_lowercase()
+                                .starts_with("multipart/byteranges")
+                        {
+                            drop(response);
+                            return Self::fetch_separate(backend, metrics, path, multi, class);
+                        }
                         if response.content_length().is_some_and(|n| n > limit) {
                             return Err(invalid("HTTP object size limit"));
                         }
                         let expected = range.map(|(_, n)| n).or(response.content_length());
                         let mut b = Vec::new();
-                        let read = response.take(limit + 1).read_to_end(&mut b);
+                        let read = (|| -> std::io::Result<()> {
+                            let mut response = response.take(limit + 1);
+                            let mut buffer = [0u8; 64 * 1024];
+                            loop {
+                                let n = response.read(&mut buffer)?;
+                                if n == 0 {
+                                    return Ok(());
+                                }
+                                metrics.add(n, class);
+                                b.extend_from_slice(&buffer[..n]);
+                            }
+                        })();
                         let fetched = b.len();
-                        self.metrics.add(fetched, class);
                         if fetched as u64 > limit {
                             return Err(invalid("HTTP object size limit"));
                         }
@@ -431,11 +541,13 @@ impl UrlSource {
                                     last = "truncated HTTP response".into();
                                 } else {
                                     tracing::debug!(
-                                        "GET {url} [{}] -> {}, {fetched} bytes ({class}) in {} ms",
-                                        describe_range(range),
+                                        "GET {url} [{protocol:?}] [{description}] -> {}, {fetched} bytes ({class}) in {} ms",
                                         status.as_u16(),
                                         started.elapsed().as_millis()
                                     );
+                                    if !multi.is_empty() {
+                                        return ranges::decode(&content_type, &b, multi).map(Some);
+                                    }
                                     return Ok(Some(b));
                                 }
                             }
@@ -460,6 +572,292 @@ impl UrlSource {
             }
         }
         Err(invalid(format!("HTTP retrieval failed: {path}: {last}")))
+    }
+
+    fn fetch_separate(
+        backend: &Backend,
+        metrics: &mut Metrics,
+        path: &str,
+        ranges: &[(u64, u64)],
+        class: Class,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut out = vec![];
+        for &(offset, length) in ranges {
+            let Some(bytes) = Self::fetch_from(
+                backend,
+                metrics,
+                path,
+                length as usize,
+                Some((offset, length)),
+                class,
+            )?
+            else {
+                return Ok(None);
+            };
+            out.extend(bytes);
+        }
+        Ok(Some(out))
+    }
+
+    /// Combine disjoint ranges per pack without fetching the intervening gaps.
+    /// Each group is bounded to 16 ranges and 16 MiB of requested bytes.
+    fn fetch_runs(&mut self, runs: &[Run], class: Class) -> Result<Vec<Option<Vec<u8>>>> {
+        if self.read_ahead || matches!(self.backend, Backend::File { .. }) {
+            return runs
+                .iter()
+                .map(|(pack, start, end, _)| self.pack_range(*pack, *start, *end, class))
+                .collect();
+        }
+        let mut groups: Vec<(Id, Vec<(u64, u64)>)> = vec![];
+        for (pack, start, end, _) in runs {
+            let n = end - start;
+            if let Some((last, ranges)) = groups.last_mut()
+                && last == pack
+                && ranges.len() < 16
+                && ranges.iter().map(|(_, n)| n).sum::<u64>() + n <= MAX_RANGE
+            {
+                ranges.push((*start, n));
+            } else {
+                groups.push((*pack, vec![(*start, n)]));
+            }
+        }
+        let mut out = vec![];
+        // Limit total response buffers to 64 MiB plus bounded multipart headers.
+        for wave in groups.chunks(4) {
+            let backend = &self.backend;
+            let progress = &self.metrics.progress;
+            let results = std::thread::scope(|scope| {
+                let handles: Vec<_> = wave
+                    .iter()
+                    .map(|(pack, ranges)| {
+                        scope.spawn(move || {
+                            let mut metrics = Metrics {
+                                progress: progress.clone(),
+                                ..Default::default()
+                            };
+                            let path = pack_url(*pack, "pack");
+                            let result = if ranges.len() == 1 {
+                                Self::fetch_from(
+                                    backend,
+                                    &mut metrics,
+                                    &path,
+                                    ranges[0].1 as usize,
+                                    Some(ranges[0]),
+                                    class,
+                                )
+                            } else {
+                                let limit = ranges.iter().map(|(_, n)| *n as usize).sum::<usize>()
+                                    + ranges.len() * 4096;
+                                Self::fetch_request(
+                                    backend,
+                                    &mut metrics,
+                                    &path,
+                                    limit,
+                                    None,
+                                    class,
+                                    ranges,
+                                )
+                            };
+                            (result, metrics)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().map_err(|_| invalid("HTTP worker panicked")))
+                    .collect::<Vec<_>>()
+            });
+            self.metrics.max_in_flight = self.metrics.max_in_flight.max(wave.len() as u64);
+            let mut error = None;
+            for ((_, ranges), result) in wave.iter().zip(results) {
+                match result {
+                    Ok((result, metrics)) => {
+                        self.metrics.merge(metrics);
+                        match result {
+                            Ok(Some(bytes)) => {
+                                let mut at = 0;
+                                for &(_, n) in ranges {
+                                    out.push(Some(bytes[at..at + n as usize].to_vec()));
+                                    at += n as usize;
+                                }
+                            }
+                            Ok(None) => out.extend(ranges.iter().map(|_| None)),
+                            Err(e) => {
+                                error.get_or_insert(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        error.get_or_insert(e);
+                    }
+                }
+            }
+            if let Some(e) = error {
+                return Err(e);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Network workers share the connection pool, never the mutable cache. Each
+    /// wave bounds response memory as well as the number of outstanding requests.
+    fn fetch_many(
+        &mut self,
+        requests: &[FetchRequest],
+        class: Class,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        if requests.len() <= 1 || matches!(self.backend, Backend::File { .. }) {
+            return requests
+                .iter()
+                .map(|(path, limit, range)| self.fetch(path, *limit, *range, class))
+                .collect();
+        }
+        let mut out = Vec::with_capacity(requests.len());
+        tracing::debug!(
+            "lookup batch: {} page requests, concurrency <= 16",
+            requests.len()
+        );
+        for wave in requests.chunks(16) {
+            let backend = &self.backend;
+            let progress = &self.metrics.progress;
+            let results = std::thread::scope(|scope| {
+                let handles: Vec<_> = wave
+                    .iter()
+                    .map(|(path, limit, range)| {
+                        scope.spawn(move || {
+                            let mut metrics = Metrics {
+                                progress: progress.clone(),
+                                ..Default::default()
+                            };
+                            let result = Self::fetch_from(
+                                backend,
+                                &mut metrics,
+                                path,
+                                *limit,
+                                *range,
+                                class,
+                            );
+                            (result, metrics)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().map_err(|_| invalid("HTTP worker panicked")))
+                    .collect::<Vec<_>>()
+            });
+            if matches!(self.backend, Backend::Http { .. }) {
+                self.metrics.max_in_flight = self.metrics.max_in_flight.max(wave.len() as u64);
+            }
+            let mut error = None;
+            for result in results {
+                match result {
+                    Ok((result, metrics)) => {
+                        self.metrics.merge(metrics);
+                        match result {
+                            Ok(bytes) => out.push(bytes),
+                            Err(e) => {
+                                error.get_or_insert(e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        error.get_or_insert(e);
+                    }
+                }
+            }
+            if let Some(e) = error {
+                return Err(e);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolve a bounded batch breadth-first, fetching each shared radix page once.
+    fn locate_many(&mut self, ids: &[Id]) -> Result<Vec<Location>> {
+        use mersync_store::{LookupNode, MAX_LOOKUP_BYTES, PackIndex, lookup_url};
+        loop {
+            let mut locations = BTreeMap::new();
+            for &id in ids {
+                if let Some(loc) = self.cache.pack_location(id)? {
+                    locations.insert(id, loc);
+                }
+            }
+            if locations.len() == ids.iter().collect::<BTreeSet<_>>().len() {
+                return Ok(ids.iter().map(|id| locations[id]).collect());
+            }
+            if let Some(root) = self.lookup_root {
+                let mut pending: Vec<_> = ids
+                    .iter()
+                    .filter(|id| !locations.contains_key(id))
+                    .map(|&id| (id, root))
+                    .collect();
+                for depth in 0..=64 {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    let pages: BTreeSet<_> = pending.iter().map(|(_, page)| *page).collect();
+                    let missing: Vec<_> = pages
+                        .iter()
+                        .filter(|id| !self.lookup_pages.objects.contains_key(id))
+                        .copied()
+                        .collect();
+                    let requests: Vec<_> = missing
+                        .iter()
+                        .map(|&id| (lookup_url(id), MAX_LOOKUP_BYTES, None))
+                        .collect();
+                    let fetched = self.fetch_many(&requests, Class::Metadata)?;
+                    for (id, bytes) in missing.into_iter().zip(fetched) {
+                        if let Some(bytes) = bytes {
+                            LookupNode::decode(&bytes, id)?;
+                            self.lookup_pages.insert(id, bytes);
+                        }
+                    }
+                    let mut nodes = BTreeMap::new();
+                    for page in pages {
+                        if let Some(bytes) = self.lookup_pages.objects.get(&page) {
+                            let node = LookupNode::decode(bytes, page)?;
+                            if let LookupNode::Leaf(entries) = &node {
+                                self.cache.add_index(
+                                    page,
+                                    &PackIndex {
+                                        entries: entries.clone(),
+                                        packs: Default::default(),
+                                    },
+                                )?;
+                            }
+                            nodes.insert(page, node);
+                        }
+                    }
+                    let mut next = vec![];
+                    for (id, page) in pending {
+                        match nodes.get(&page) {
+                            Some(LookupNode::Leaf(entries)) => {
+                                if let Ok(i) = entries.binary_search_by_key(&id, |(id, _)| *id) {
+                                    locations.insert(id, entries[i].1);
+                                }
+                            }
+                            Some(LookupNode::Branch(children)) if depth < 64 => {
+                                if let Some(page) = children[LookupNode::slot(id, depth)] {
+                                    next.push((id, page));
+                                }
+                            }
+                            Some(LookupNode::Branch(_)) => {
+                                return Err(invalid("lookup depth limit"));
+                            }
+                            None => {}
+                        }
+                    }
+                    pending = next;
+                }
+                if ids.iter().all(|id| locations.contains_key(id)) {
+                    return Ok(ids.iter().map(|id| locations[id]).collect());
+                }
+            }
+            if !self.refresh()? {
+                return Err(invalid("unavailable object (not in any listed pack)"));
+            }
+        }
     }
 
     /// Cache newly listed indexes and forget removed ones. Returns false if a listed
@@ -522,74 +920,14 @@ impl UrlSource {
     }
 
     fn locate(&mut self, id: Id) -> Result<Location> {
-        loop {
-            if let Some(loc) = self.cache.pack_location(id)? {
-                tracing::trace!(
-                    "object {id}: pack {} bytes={}+{}",
-                    loc.pack,
-                    loc.offset,
-                    loc.length
-                );
-                return Ok(loc);
-            }
-            if let Some(root) = self.lookup_root {
-                if let Some(loc) = self.lookup_location(root, id)? {
-                    return Ok(loc);
-                }
-            }
-            tracing::debug!("object {id} is not in the cached locations; refreshing lookup refs");
-            if !self.refresh()? {
-                return Err(invalid(format!(
-                    "unavailable object: {id} (not in any listed pack)"
-                )));
-            }
-        }
-    }
-
-    /// Walk only the radix path selected by the object hash. No complete index list
-    /// or unrelated leaf is fetched. A removed page triggers root refresh/retry.
-    fn lookup_location(&mut self, mut page: Id, wanted: Id) -> Result<Option<Location>> {
-        use mersync_store::{LookupNode, MAX_LOOKUP_BYTES, PackIndex, lookup_url};
-        for depth in 0..=64 {
-            let bytes = match self.lookup_pages.objects.get(&page) {
-                Some(bytes) => bytes.clone(),
-                None => {
-                    let bytes =
-                        self.fetch(&lookup_url(page), MAX_LOOKUP_BYTES, None, Class::Metadata)?;
-                    let Some(bytes) = bytes else {
-                        return Ok(None);
-                    };
-                    // Verify before caching the immutable page.
-                    LookupNode::decode(&bytes, page)?;
-                    self.lookup_pages.insert(page, bytes.clone());
-                    bytes
-                }
-            };
-            match LookupNode::decode(&bytes, page)? {
-                LookupNode::Leaf(entries) => {
-                    let loc = entries
-                        .binary_search_by_key(&wanted, |(id, _)| *id)
-                        .ok()
-                        .map(|i| entries[i].1);
-                    self.cache.add_index(
-                        page,
-                        &PackIndex {
-                            entries,
-                            packs: Default::default(),
-                        },
-                    )?;
-                    return Ok(loc);
-                }
-                LookupNode::Branch(children) if depth < 64 => {
-                    let Some(next) = children[LookupNode::slot(wanted, depth)] else {
-                        return Ok(None);
-                    };
-                    page = next;
-                }
-                _ => return Err(invalid("lookup depth limit")),
-            }
-        }
-        Err(invalid("lookup depth limit"))
+        let loc = self.locate_many(&[id])?[0];
+        tracing::trace!(
+            "object {id}: pack {} bytes={}+{}",
+            loc.pack,
+            loc.offset,
+            loc.length
+        );
+        Ok(loc)
     }
 
     /// Read aligned pack blocks, reusing bytes across metadata and payload requests.
@@ -755,6 +1093,7 @@ impl UrlSource {
     fn pack_data_many(&mut self, wanted: &[(Id, u64)]) -> Result<Vec<Vec<u8>>> {
         let mut out = vec![Vec::new(); wanted.len()];
         let mut located = Vec::with_capacity(wanted.len());
+        let mut unresolved = vec![];
         for (i, &(id, n)) in wanted.iter().enumerate() {
             if n > MAX_CHUNK as u64 {
                 return Err(invalid("chunk length limit"));
@@ -766,7 +1105,10 @@ impl UrlSource {
                 out[i] = b;
                 continue;
             }
-            let loc = self.locate(id)?;
+            unresolved.push((i, id, n));
+        }
+        let ids: Vec<_> = unresolved.iter().map(|&(_, id, _)| id).collect();
+        for ((i, _, n), loc) in unresolved.into_iter().zip(self.locate_many(&ids)?) {
             if loc.length as u64 != n {
                 return Err(invalid("downloaded chunk digest/length mismatch"));
             }
@@ -774,13 +1116,14 @@ impl UrlSource {
         }
         let runs = Self::runs(located);
         tracing::debug!(
-            "fetch {} chunk(s): {} prefetched, {} range request(s)",
+            "fetch {} chunk(s): {} prefetched, {} range(s) before HTTP batching",
             wanted.len(),
             wanted.len() - runs.iter().map(|r| r.3.len()).sum::<usize>(),
             runs.len()
         );
-        for (pack, start, end, members) in runs {
-            let Some(bytes) = self.pack_range(pack, start, end, Class::Chunk)? else {
+        let fetched = self.fetch_runs(&runs, Class::Chunk)?;
+        for ((_, start, _, members), bytes) in runs.into_iter().zip(fetched) {
+            let Some(bytes) = bytes else {
                 // Removed by server GC: fall back to individual relocation.
                 for (_, i) in members {
                     out[i] = self.data(wanted[i].0, wanted[i].1)?;
@@ -806,15 +1149,22 @@ impl UrlSource {
             // directory children now could evict payload before it is materialized.
             return Ok(());
         }
+        let candidates: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| !self.stash.objects.contains_key(id))
+            .take(1024)
+            .collect();
+        let mut missing = vec![];
+        for id in candidates {
+            if !self.cache.contains(id)? {
+                missing.push(id);
+            }
+        }
+        let locations = self.locate_many(&missing)?;
         let mut located = vec![];
         let mut budget = STASH_BYTES / 2;
-        for (i, &id) in ids.iter().enumerate() {
-            if self.stash.objects.contains_key(&id) || self.cache.contains(id)? {
-                continue;
-            }
-            let Some(loc) = self.cache.pack_location(id)? else {
-                continue;
-            };
+        for (i, loc) in locations.into_iter().enumerate() {
             let Some(rest) = budget.checked_sub(loc.length as usize) else {
                 break;
             };
@@ -831,15 +1181,15 @@ impl UrlSource {
             runs.iter().map(|r| r.3.len()).sum::<usize>(),
             runs.len()
         );
-        for (pack, start, end, _) in runs {
-            let mut at = start;
-            // Stash windows are bounded so they are never mistaken for chunk runs.
-            while at < end {
-                let stop = end.min(at + MAX_CHUNK.max(MAX_METADATA) as u64);
-                if self.pack_range(pack, at, stop, Class::Prefetch)?.is_none() {
-                    return Ok(());
-                }
-                at = stop;
+        let fetched = self.fetch_runs(&runs, Class::Prefetch)?;
+        for ((pack, start, end, _), bytes) in runs.into_iter().zip(fetched) {
+            let Some(bytes) = bytes else {
+                continue;
+            };
+            for (id, offset, length) in self.cache.pack_range(pack, start, end)? {
+                let at = (offset - start) as usize;
+                self.stash
+                    .insert(id, bytes[at..at + length as usize].to_vec());
             }
         }
         Ok(())
@@ -847,6 +1197,11 @@ impl UrlSource {
 }
 
 impl Source for UrlSource {
+    fn progress(&mut self, event: ProgressEvent) {
+        if let Some(progress) = &self.metrics.progress {
+            progress.record(event);
+        }
+    }
     fn transfer_mode(&mut self, mode: TransferMode) -> Result<()> {
         let enabled = mode != TransferMode::Selective;
         self.read_ahead =
@@ -886,6 +1241,19 @@ impl Source for UrlSource {
 
     fn reused_data(&mut self) {
         self.metrics.objects_reused += 1;
+    }
+
+    fn cached_object(&mut self, id: Id) -> Result<Option<Object>> {
+        if !self.cache.contains(id)? {
+            return Ok(None);
+        }
+        match self.cache.object(id) {
+            Ok(object) => Ok(Some(object)),
+            Err(_) => {
+                self.cache.forget_object(id)?;
+                Ok(None)
+            }
+        }
     }
 
     fn object(&mut self, id: Id) -> Result<Object> {

@@ -8,7 +8,7 @@ use mersync_store::{
     Root, atomic_write, bounded_read, ensure_dir, lock, open_nofollow, remove_if_present, sync_dir,
     sync_filesystem, unique, write_ref,
 };
-use mersync_transport::{Source, TransferMode};
+use mersync_transport::{ProgressEvent, Source, TransferMode};
 pub use snapshot::{SyncResult, active_root, sync_snapshot};
 use std::{
     collections::BTreeMap,
@@ -74,6 +74,7 @@ pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<
             for b in source.data_many(window)? {
                 f.write_all(&b)?;
                 hash.update(&b);
+                source.progress(ProgressEvent::Written(b.len() as u64));
             }
             window.clear();
             Ok(())
@@ -134,7 +135,7 @@ fn check_file(source: &mut dyn Source, id: Id, path: &Path, content: bool) -> Re
         }
         h.update(&buf[..n]);
     }
-    // The digest proves the content; chunk lists are not kept between syncs.
+    // The file digest proves the reconstructed content.
     if Id(*h.finalize().as_bytes()) != digest {
         return Err(invalid(format!("file digest mismatch: {}", path.display())));
     }

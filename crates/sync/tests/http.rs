@@ -54,34 +54,67 @@ impl Server {
                                 break;
                             }
                             let header = header.to_ascii_lowercase();
-                            if let Some((a, b)) = header
-                                .trim()
-                                .strip_prefix("range: bytes=")
-                                .and_then(|r| r.split_once('-'))
-                            {
-                                range = Some((
-                                    a.parse::<usize>().unwrap(),
-                                    b.parse::<usize>().unwrap(),
-                                ));
+                            if let Some(value) = header.trim().strip_prefix("range: bytes=") {
+                                range = Some(
+                                    value
+                                        .split(',')
+                                        .map(|r| {
+                                            let (a, b) = r.split_once('-').unwrap();
+                                            (
+                                                a.parse::<usize>().unwrap(),
+                                                b.parse::<usize>().unwrap(),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>(),
+                                );
                             }
                         }
-                        if let Some((a, b)) = range {
+                        if let Some(ranges) = &range {
                             captured
                                 .lock()
                                 .unwrap()
                                 .last_mut()
                                 .unwrap()
-                                .push_str(&format!("#{a}-{b}"));
+                                .push_str(&format!(
+                                    "#{}",
+                                    ranges
+                                        .iter()
+                                        .map(|(a, b)| format!("{a}-{b}"))
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                ));
                         }
                         let relative = path.strip_prefix("/feed/").unwrap();
                         assert!(!relative.contains(".."));
                         match fs::read(root.join(relative)) {
                             Ok(bytes) => {
+                                let mut content_type = String::new();
                                 let (status, bytes) = match range {
-                                    Some((a, b)) => ("206 Partial Content", bytes[a..=b].to_vec()),
+                                    Some(ranges) if ranges.len() > 1 => {
+                                        content_type =
+                                            "Content-Type: multipart/byteranges; boundary=test\r\n"
+                                                .into();
+                                        let mut body = vec![];
+                                        for (a, b) in ranges {
+                                            write!(
+                                                body,
+                                                "--test\r\nContent-Range: bytes {a}-{b}/{}\r\n\r\n",
+                                                bytes.len()
+                                            )
+                                            .unwrap();
+                                            body.extend_from_slice(&bytes[a..=b]);
+                                            body.extend_from_slice(b"\r\n");
+                                        }
+                                        body.extend_from_slice(b"--test--\r\n");
+                                        ("206 Partial Content", body)
+                                    }
+                                    Some(ranges) => {
+                                        let (a, b) = ranges[0];
+                                        ("206 Partial Content", bytes[a..=b].to_vec())
+                                    }
                                     None => ("200 OK", bytes),
                                 };
-                                write!(stream,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).unwrap();
+                                write!(stream,"HTTP/1.1 {status}\r\n{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).unwrap();
                                 if truncate_once.as_ref() == Some(&path) && !truncated {
                                     truncated = true;
                                     let _ = stream.write_all(&bytes[..bytes.len() / 2]);

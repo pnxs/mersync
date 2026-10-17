@@ -103,9 +103,18 @@ struct ReuseSource<'a> {
     reused: u64,
 }
 impl Source for ReuseSource<'_> {
+    fn progress(&mut self, event: ProgressEvent) {
+        self.source.progress(event);
+    }
     /// Delegate metadata reads to the underlying source.
     fn object(&mut self, id: Id) -> Result<Object> {
         self.source.object(id)
+    }
+    fn cached_object(&mut self, id: Id) -> Result<Option<Object>> {
+        self.source.cached_object(id)
+    }
+    fn prefetch(&mut self, ids: &[Id]) {
+        self.source.prefetch(ids);
     }
     /// Delegate latest-snapshot lookup to the underlying source.
     fn latest(&mut self) -> Result<Id> {
@@ -148,6 +157,7 @@ impl ReuseSource<'_> {
             // A damaged predecessor may be short; such chunks are downloaded instead.
             if self.file.read_exact(&mut b).is_ok() && mersync_core::data_id(&b) == id {
                 self.source.reused_data();
+                self.source.progress(ProgressEvent::Reused(length));
                 self.reused += 1;
                 return Ok(Some(b));
             }
@@ -156,8 +166,59 @@ impl ReuseSource<'_> {
     }
 }
 
+/// Read a predecessor's chunk tree exclusively from the verified cache. Old
+/// clients or partial caches fall back to local chunking, never remote old trees.
+fn cached_chunks(
+    source: &mut dyn Source,
+    root: Option<Id>,
+    size: u64,
+    out: &mut BTreeMap<Id, (u64, u64)>,
+) -> Result<bool> {
+    fn visit(
+        source: &mut dyn Source,
+        id: Id,
+        depth: usize,
+        offset: &mut u64,
+        out: &mut BTreeMap<Id, (u64, u64)>,
+    ) -> Result<Option<(u64, u64)>> {
+        if depth > MAX_DEPTH {
+            return Ok(None);
+        }
+        let Some(Object::ChunkListNode { leaves, branches }) = source.cached_object(id)? else {
+            return Ok(None);
+        };
+        let start = *offset;
+        let mut count = 0u64;
+        for c in leaves {
+            out.entry(c.id).or_insert((*offset, c.length));
+            *offset = offset
+                .checked_add(c.length)
+                .ok_or_else(|| invalid("chunk offset overflow"))?;
+            count += 1;
+        }
+        for b in branches {
+            let Some((bytes, chunks)) = visit(source, b.id, depth + 1, offset, out)? else {
+                return Ok(None);
+            };
+            if bytes != b.bytes || chunks != b.chunks {
+                return Ok(None);
+            }
+            count = count
+                .checked_add(chunks)
+                .ok_or_else(|| invalid("chunk count overflow"))?;
+        }
+        Ok(Some((*offset - start, count)))
+    }
+    match root {
+        None => Ok(size == 0),
+        Some(root) => {
+            Ok(visit(source, root, 0, &mut 0, out)?.is_some_and(|(bytes, _)| bytes == size))
+        }
+    }
+}
+
 /// Reconstruct a file using verified chunks from its installed predecessor where possible.
-/// Re-chunk the predecessor with its original parameters and fetch missing chunks from the source.
+/// Use retained chunk metadata for local offsets; re-chunk if that metadata is incomplete.
 /// Return bytes written and the number of locally reused chunks.
 pub(super) fn materialize_reusing_file(
     source: &mut dyn Source,
@@ -175,20 +236,28 @@ pub(super) fn materialize_reusing_file(
         Ok(file) if file.metadata()?.is_file() => file,
         _ => return Ok((materialize_file(source, id, path)?, 0)),
     };
-    // Chunk lists are not cached between syncs: re-chunk the installed copy with its
-    // snapshot's parameters, which reproduces its chunk boundaries and IDs.
-    let Object::File { params, .. } = source.object(old)? else {
+    let Object::File {
+        params, tree, size, ..
+    } = source.object(old)?
+    else {
         return Err(invalid("expected File"));
     };
     let mut chunks = BTreeMap::new();
-    let mut offset = 0u64;
-    mersync_chunker::split(&mut file, params, |b| {
-        chunks
-            .entry(mersync_core::data_id(b))
-            .or_insert((offset, b.len() as u64));
-        offset += b.len() as u64;
-        Ok(())
-    })?;
+    // Retained hash trees describe predecessor offsets without reading or hashing
+    // the whole file first. Every reused chunk is still verified on read.
+    let cached = cached_chunks(source, tree, size, &mut chunks)?;
+    if !cached {
+        chunks.clear();
+        let mut offset = 0u64;
+        mersync_chunker::split(&mut file, params, |b| {
+            chunks
+                .entry(mersync_core::data_id(b))
+                .or_insert((offset, b.len() as u64));
+            offset += b.len() as u64;
+            Ok(())
+        })?;
+    }
+    tracing::debug!(cached_chunk_tree = cached, "prepared local chunk reuse");
     let mut reuse = ReuseSource {
         source,
         file,
@@ -522,15 +591,23 @@ fn sync_snapshot_inner(
         .map(|id| tree::snapshot(source, id).map(|s| s.0))
         .transpose()?;
     let mut changed_files = 0;
+    let mut changed_bytes = 0;
+    source.progress(ProgressEvent::Phase("comparing"));
 
     if let Some(previous) = previous {
         tree::diff(source, previous, target, |c| {
             if c.kind == Kind::File {
                 changed_files += 1;
+                changed_bytes += c.size.unwrap_or(0);
             }
             Ok(())
         })?;
+        source.progress(ProgressEvent::Changes {
+            files: changed_files,
+            bytes: changed_bytes,
+        });
     }
+    source.progress(ProgressEvent::Phase("transferring"));
 
     let mut journal = Journal {
         target,
@@ -552,10 +629,15 @@ fn sync_snapshot_inner(
     let bytes_written = stage_dir(source, root, old_root, &output, &stage, 0, &mut links)?;
     if previous.is_none() {
         changed_files = links.files;
+        source.progress(ProgressEvent::Changes {
+            files: changed_files,
+            bytes: bytes_written,
+        });
     }
 
     // Reconstructed files were digest-checked while written and kept files were
     // checked when linked, so the staged tree is not walked again. Staged data must be durable before installation starts moving entries.
+    source.progress(ProgressEvent::Phase("installing"));
     sync_filesystem(&stage)?;
     journal.phase = Phase::Installing;
     atomic_write(&journal_path, &serde_json::to_vec(&journal).or_invalid()?)?;
@@ -579,6 +661,101 @@ fn sync_snapshot_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_chunk_trees_reuse_verified_local_data_and_missing_trees_fall_back() {
+        use mersync_store::Store;
+        struct CachedSource {
+            repo: Store,
+            cache: Store,
+            cached_reads: usize,
+            downloaded: u64,
+        }
+        impl Source for CachedSource {
+            fn object(&mut self, id: Id) -> Result<Object> {
+                self.repo.object(id)
+            }
+            fn latest(&mut self) -> Result<Id> {
+                self.repo.latest()
+            }
+            fn data(&mut self, id: Id, n: u64) -> Result<Vec<u8>> {
+                self.downloaded += n;
+                self.repo.data(id, n)
+            }
+            fn cached_object(&mut self, id: Id) -> Result<Option<Object>> {
+                self.cached_reads += 1;
+                if self.cache.contains(id)? {
+                    Ok(Some(self.cache.object(id)?))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+        fn file(repo: &Store, snapshot: Id) -> Id {
+            let Object::Snapshot { root, .. } = repo.object(snapshot).unwrap() else {
+                panic!()
+            };
+            Directory::new(&mut repo.clone(), root)
+                .unwrap()
+                .next(&mut repo.clone())
+                .unwrap()
+                .unwrap()
+                .id
+        }
+        fn copy(repo: &Store, cache: &Store, id: Id) {
+            let object = repo.object(id).unwrap();
+            cache.import_object(id, &object.encode().unwrap()).unwrap();
+            for id in object.children() {
+                copy(repo, cache, id);
+            }
+        }
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("src");
+        fs::create_dir(&dir).unwrap();
+        let original = mersync_testkit::pseudo_random(42, 2 * 1024 * 1024);
+        fs::write(dir.join("file"), &original).unwrap();
+        let repo = Store::new(t.path().join("repo")).unwrap();
+        let old = mersync_publisher::publish(&dir, &repo, Default::default(), false).unwrap();
+        let cache = Store::metadata(t.path().join("cache")).unwrap();
+        copy(&repo, &cache, old);
+        cache.set_root(mersync_store::Root::Installed, old).unwrap();
+        super::super::gc::collect(&cache, false).unwrap();
+        let old = file(&repo, old);
+        let mut edited = original.clone();
+        edited[1000] ^= 1;
+        fs::write(dir.join("file"), &edited).unwrap();
+        let new = mersync_publisher::publish(&dir, &repo, Default::default(), false).unwrap();
+        let new = file(&repo, new);
+        let local = t.path().join("installed");
+        // A damaged local chunk must be downloaded, even with valid cached offsets.
+        let mut damaged = original.clone();
+        damaged[1024 * 1024] ^= 1;
+        fs::write(&local, damaged).unwrap();
+        let mut source = CachedSource {
+            repo,
+            cache,
+            cached_reads: 0,
+            downloaded: 0,
+        };
+        let output = t.path().join("cached-output");
+        let (_, reused) =
+            materialize_reusing_file(&mut source, new, Some(old), &local, &output).unwrap();
+        assert_eq!(fs::read(output).unwrap(), edited);
+        assert!(source.cached_reads > 0);
+        assert!(reused > 0);
+        assert!(source.downloaded < original.len() as u64 / 2);
+        for (id, _) in source.cache.metadata_objects().unwrap() {
+            if matches!(
+                source.cache.object(id).unwrap(),
+                Object::ChunkListNode { .. }
+            ) {
+                source.cache.forget_object(id).unwrap();
+            }
+        }
+        let output = t.path().join("fallback-output");
+        materialize_reusing_file(&mut source, new, Some(old), &local, &output).unwrap();
+        assert_eq!(fs::read(output).unwrap(), edited);
+    }
 
     /// Check recovery at installation checkpoints and cleanup of journals, pending markers, and staging.
     #[test]

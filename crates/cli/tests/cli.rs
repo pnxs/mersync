@@ -156,6 +156,46 @@ fn clone_preserves_hardlinks_without_linking_identical_independent_files() {
 }
 
 #[test]
+fn sync_statistics_respect_output_switches() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    fs::create_dir(cwd.join("source")).unwrap();
+    fs::write(cwd.join("source/file"), b"payload").unwrap();
+    mersync(cwd, &["store", "publish", "source", "repo"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_mersync"))
+        .current_dir(cwd)
+        .args(["clone", &file_url(&cwd.join("repo")), "data"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("sync ["), "{stderr}");
+    assert!(stderr.contains("complete"), "{stderr}");
+    assert!(stderr.contains("1 changed files"), "{stderr}");
+    for flag in ["--no-progress", "--quiet", "--json"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mersync"))
+            .current_dir(cwd.join("data"))
+            .args(["sync", flag])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty(), "{flag}: {:?}", out.stderr);
+        if flag == "--quiet" {
+            assert!(out.stdout.is_empty());
+        } else if flag == "--json" {
+            let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(value["progress"]["phase"], "complete");
+        } else {
+            assert!(
+                String::from_utf8(out.stdout)
+                    .unwrap()
+                    .contains("up to date")
+            );
+        }
+    }
+}
+
+#[test]
 fn quiet_prints_nothing_and_debug_traces_store_reads() {
     let t = tempfile::tempdir().unwrap();
     let cwd = t.path();

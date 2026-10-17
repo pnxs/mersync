@@ -96,7 +96,7 @@ GET v1/packs/{index}.idx                        -> immutable index
 GET v1/packs/{pack}.pack  Range: bytes=a-b      -> 206 with exactly those bytes
 ```
 
-- Hosts must support single byte-range requests; a 200 response to a range request is an error. Clients cache index entries as metadata, fetch only indexes they have not seen, and forget unlisted ones. If an index or pack returns 404 (merged or collected meanwhile), they reload the list and relocate the object, with a bounded number of reloads.
+- Hosts must support single byte-range requests; a 200 response to a single-range request is an error. Clients may combine disjoint ranges from one pack into a multipart byte-range request, falling back to single ranges when the host ignores or does not support multi-range requests. Clients cache index entries as metadata, fetch only indexes they have not seen, and forget unlisted ones. If an index or pack returns 404 (merged or collected meanwhile), they reload the list and relocate the object, with a bounded number of reloads.
 - Clients may coalesce objects of one pack into a single range when the gaps between them are at most 16 KiB and the range is at most 16 MiB. Every object taken from a coalesced response is verified like an individual download before use.
 - Locate every object, including the target Snapshot, through the cached index entries. Serve bytes exactly as stored, with no format conversion.
 - The source URL identifies the store root and may include a path prefix; normalize it as a directory URL before appending the relative paths above.
