@@ -128,9 +128,6 @@ impl Store {
         entries: &[(Id, Location)],
         depth: usize,
     ) -> Result<Id> {
-        if depth > 64 {
-            return Err(invalid("lookup depth limit"));
-        }
         let node = root
             .map(|id| self.read_lookup(id))
             .transpose()?

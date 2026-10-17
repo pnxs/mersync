@@ -60,14 +60,11 @@ pub fn ensure_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         ensure_dir(parent)?;
     }
-    if path.exists() {
-        if !fs::symlink_metadata(path)?.is_dir() {
-            return Err(invalid(format!("not a real directory: {}", path.display())));
-        }
-        return Ok(());
-    }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        ensure_dir(parent)?;
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => return Ok(()),
+        Ok(_) => return Err(invalid(format!("not a real directory: {}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     fs::create_dir(path)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {

@@ -740,7 +740,6 @@ version = "0.1.0"
 dependencies = [
  "mersync-core",
  "mersync-testkit",
- "tempfile",
 ]
 
 [[package]]
@@ -769,7 +768,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "serde",
- "tempfile",
  "thiserror",
 ]
 

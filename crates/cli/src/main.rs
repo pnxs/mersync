@@ -1172,17 +1172,9 @@ fn run(cli: Cli) -> Result<()> {
 fn init_tracing(debug: Option<LevelFilter>, quiet: bool) {
     let filter = match debug {
         Some(level) => EnvFilter::new(
-            [
-                "cli",
-                "core",
-                "chunker",
-                "store",
-                "publisher",
-                "transport",
-                "sync",
-            ]
-            .iter()
-            .fold("warn".to_owned(), |f, c| format!("{f},mersync_{c}={level}")),
+            ["core", "chunker", "store", "publisher", "transport", "sync"]
+                .iter()
+                .fold("warn".to_owned(), |f, c| format!("{f},mersync_{c}={level}")),
         ),
         None => EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| EnvFilter::new(if quiet { "error" } else { "warn" })),

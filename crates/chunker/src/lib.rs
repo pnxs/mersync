@@ -22,15 +22,13 @@ pub fn split(
     let mask = (1u64 << params.mask_bits) - 1;
     let t = &table::TABLE;
     let mut buf = vec![0u8; WINDOW + 4 * max + READ];
-    // buf[0] is stream offset `base`; WINDOW bytes of history precede `start` once compacted.
-    let mut base = 0u64;
+    // WINDOW bytes of history precede `start` once compacted.
     let (mut start, mut filled, mut eof) = (0usize, 0usize, false);
     loop {
         while !eof && filled < start + max {
             if filled + READ > buf.len() {
                 let drop = start - WINDOW;
                 buf.copy_within(drop..filled, 0);
-                base += drop as u64;
                 start -= drop;
                 filled -= drop;
             }
@@ -54,7 +52,7 @@ pub fn split(
             }
             if hash & mask == 0 {
                 cut = first;
-            } else if base > 0 || first >= WINDOW {
+            } else if first >= WINDOW {
                 for i in first..end {
                     hash = hash.rotate_left(1) ^ t[buf[i] as usize] ^ t[buf[i - WINDOW] as usize];
                     if hash & mask == 0 {

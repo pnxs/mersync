@@ -87,8 +87,8 @@ impl Store {
         let c = self.connection()?;
         let b: Vec<u8> = c
             .query_row(
-                "SELECT bytes FROM objects WHERE id=?1 AND length(bytes)<=?2",
-                params![&id.0[..], limit as u64],
+                "SELECT bytes FROM objects WHERE id=?1",
+                params![&id.0[..]],
                 |r| r.get(0),
             )
             .map_err(sql)?;
