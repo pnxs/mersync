@@ -105,8 +105,8 @@ pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<
     apply_metadata(path, &metadata, true)?;
     Ok(written)
 }
-/// Check type, length and selected metadata; with `content`, also verify the file digest.
-fn check_file(source: &mut dyn Source, id: Id, path: &Path, content: bool) -> Result<()> {
+/// Check type, length, selected metadata, and the file content digest.
+fn check_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<()> {
     let (size, digest, _, metadata) = file_object(source, id)?;
     let m = fs::symlink_metadata(path)?;
     if !m.is_file() || m.len() != size {
@@ -121,9 +121,6 @@ fn check_file(source: &mut dyn Source, id: Id, path: &Path, content: bool) -> Re
             "file metadata mismatch: {}",
             path.display()
         )));
-    }
-    if !content {
-        return Ok(());
     }
     let mut f = open_nofollow(path)?;
     let mut h = mersync_core::file_hasher();
@@ -263,7 +260,6 @@ fn check_dir(
     depth: usize,
     prefix: &str,
     links: &mut HardlinkCheck,
-    content: bool,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(invalid("tree depth limit"));
@@ -309,11 +305,11 @@ fn check_dir(
                     }
                     listing.add_dir(&e.name);
                 }
-                None => check_dir(source, e.id, &p, depth + 1, &relative, links, content)?,
+                None => check_dir(source, e.id, &p, depth + 1, &relative, links)?,
             },
             Kind::File => {
                 if links.observe(e.hardlink.as_deref(), e.id, &relative, &p)? {
-                    check_file(source, e.id, &p, content)?;
+                    check_file(source, e.id, &p)?;
                 }
             }
         }
@@ -332,15 +328,6 @@ fn check_dir(
 }
 /// Verify a tree completely, including every file's content digest.
 pub fn verify_tree(source: &mut dyn Source, target: Id, path: &Path) -> Result<()> {
-    check_tree(source, target, path, true)
-}
-/// Verify layout, types, lengths, selected metadata and hardlinks without reading
-/// file contents.
-pub fn verify_tree_shallow(source: &mut dyn Source, target: Id, path: &Path) -> Result<()> {
-    check_tree(source, target, path, false)
-}
-/// Verify a snapshot's installed tree and hardlink capability, optionally checking file digests.
-fn check_tree(source: &mut dyn Source, target: Id, path: &Path, content: bool) -> Result<()> {
     let Object::Snapshot {
         root, hardlinks, ..
     } = source.object(target)?
@@ -348,7 +335,7 @@ fn check_tree(source: &mut dyn Source, target: Id, path: &Path, content: bool) -
         return Err(invalid("expected Snapshot"));
     };
     let mut links = HardlinkCheck::default();
-    check_dir(source, root, path, 0, "", &mut links, content)?;
+    check_dir(source, root, path, 0, "", &mut links)?;
     links.finish(hardlinks)
 }
 
@@ -573,7 +560,7 @@ fn verify_package(
                         ensure_dir(marker.parent().unwrap())?;
                         File::create(marker)?;
                         if links.observe(c.hardlink.as_deref(), c.new.unwrap(), &c.path, &p)? {
-                            check_file(source, c.new.unwrap(), &p, true)?;
+                            check_file(source, c.new.unwrap(), &p)?;
                         }
                     }
                     Kind::Directory => {

@@ -624,76 +624,33 @@ impl UrlSource {
         let mut out = vec![];
         // Limit total response buffers to 64 MiB plus bounded multipart headers.
         for wave in groups.chunks(4) {
-            let backend = &self.backend;
-            let progress = &self.metrics.progress;
-            let results = std::thread::scope(|scope| {
-                let handles: Vec<_> = wave
-                    .iter()
-                    .map(|(pack, ranges)| {
-                        scope.spawn(move || {
-                            let mut metrics = Metrics {
-                                progress: progress.clone(),
-                                ..Default::default()
-                            };
-                            let path = pack_url(*pack, "pack");
-                            let result = if ranges.len() == 1 {
-                                Self::fetch_from(
-                                    backend,
-                                    &mut metrics,
-                                    &path,
-                                    ranges[0].1 as usize,
-                                    Some(ranges[0]),
-                                    class,
-                                )
-                            } else {
-                                let limit = ranges.iter().map(|(_, n)| *n as usize).sum::<usize>()
-                                    + ranges.len() * 4096;
-                                Self::fetch_request(
-                                    backend,
-                                    &mut metrics,
-                                    &path,
-                                    limit,
-                                    None,
-                                    class,
-                                    ranges,
-                                )
-                            };
-                            (result, metrics)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().map_err(|_| invalid("HTTP worker panicked")))
-                    .collect::<Vec<_>>()
-            });
-            self.metrics.max_in_flight = self.metrics.max_in_flight.max(wave.len() as u64);
-            let mut error = None;
-            for ((_, ranges), result) in wave.iter().zip(results) {
-                match result {
-                    Ok((result, metrics)) => {
-                        self.metrics.merge(metrics);
-                        match result {
-                            Ok(Some(bytes)) => {
-                                let mut at = 0;
-                                for &(_, n) in ranges {
-                                    out.push(Some(bytes[at..at + n as usize].to_vec()));
-                                    at += n as usize;
-                                }
-                            }
-                            Ok(None) => out.extend(ranges.iter().map(|_| None)),
-                            Err(e) => {
-                                error.get_or_insert(e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        error.get_or_insert(e);
-                    }
+            let results = self.fetch_wave(wave, |backend, metrics, (pack, ranges)| {
+                let path = pack_url(*pack, "pack");
+                if ranges.len() == 1 {
+                    Self::fetch_from(
+                        backend,
+                        metrics,
+                        &path,
+                        ranges[0].1 as usize,
+                        Some(ranges[0]),
+                        class,
+                    )
+                } else {
+                    let limit = ranges.iter().map(|(_, n)| *n as usize).sum::<usize>()
+                        + ranges.len() * 4096;
+                    Self::fetch_request(backend, metrics, &path, limit, None, class, ranges)
                 }
-            }
-            if let Some(e) = error {
-                return Err(e);
+            })?;
+            for ((_, ranges), bytes) in wave.iter().zip(results) {
+                if let Some(bytes) = bytes {
+                    let mut at = 0;
+                    for &(_, n) in ranges {
+                        out.push(Some(bytes[at..at + n as usize].to_vec()));
+                        at += n as usize;
+                    }
+                } else {
+                    out.extend(ranges.iter().map(|_| None));
+                }
             }
         }
         Ok(out)
@@ -718,59 +675,68 @@ impl UrlSource {
             requests.len()
         );
         for wave in requests.chunks(16) {
-            let backend = &self.backend;
-            let progress = &self.metrics.progress;
-            let results = std::thread::scope(|scope| {
-                let handles: Vec<_> = wave
-                    .iter()
-                    .map(|(path, limit, range)| {
-                        scope.spawn(move || {
-                            let mut metrics = Metrics {
-                                progress: progress.clone(),
-                                ..Default::default()
-                            };
-                            let result = Self::fetch_from(
-                                backend,
-                                &mut metrics,
-                                path,
-                                *limit,
-                                *range,
-                                class,
-                            );
-                            (result, metrics)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().map_err(|_| invalid("HTTP worker panicked")))
-                    .collect::<Vec<_>>()
-            });
-            if matches!(self.backend, Backend::Http { .. }) {
-                self.metrics.max_in_flight = self.metrics.max_in_flight.max(wave.len() as u64);
-            }
-            let mut error = None;
-            for result in results {
-                match result {
-                    Ok((result, metrics)) => {
-                        self.metrics.merge(metrics);
-                        match result {
-                            Ok(bytes) => out.push(bytes),
-                            Err(e) => {
-                                error.get_or_insert(e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        error.get_or_insert(e);
-                    }
-                }
-            }
-            if let Some(e) = error {
-                return Err(e);
-            }
+            out.extend(
+                self.fetch_wave(wave, |backend, metrics, (path, limit, range)| {
+                    Self::fetch_from(backend, metrics, path, *limit, *range, class)
+                })?,
+            );
         }
         Ok(out)
+    }
+
+    /// Execute one bounded HTTP wave in request order. Join every worker and
+    /// merge its metrics even when another request fails, then return the first error.
+    /// Callers choose wave sizes to bound concurrency and response memory.
+    fn fetch_wave<T: Sync>(
+        &mut self,
+        wave: &[T],
+        fetch: impl Fn(&Backend, &mut Metrics, &T) -> Result<Option<Vec<u8>>> + Sync,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        let backend = &self.backend;
+        let progress = &self.metrics.progress;
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = wave
+                .iter()
+                .map(|request| {
+                    let fetch = &fetch;
+                    scope.spawn(move || {
+                        let mut metrics = Metrics {
+                            progress: progress.clone(),
+                            ..Default::default()
+                        };
+                        let result = fetch(backend, &mut metrics, request);
+                        (result, metrics)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().map_err(|_| invalid("HTTP worker panicked")))
+                .collect::<Vec<_>>()
+        });
+        self.metrics.max_in_flight = self.metrics.max_in_flight.max(wave.len() as u64);
+        let mut out = Vec::with_capacity(wave.len());
+        let mut error = None;
+        for result in results {
+            match result {
+                Ok((result, metrics)) => {
+                    self.metrics.merge(metrics);
+                    match result {
+                        Ok(bytes) => out.push(bytes),
+                        Err(e) => {
+                            error.get_or_insert(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        match error {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
     }
 
     /// Resolve a bounded batch breadth-first, fetching each shared radix page once.
