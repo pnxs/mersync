@@ -31,6 +31,7 @@ pub enum ProgressEvent {
     Resumed(u64),
 }
 
+/// Shared live counters of one sync, updated by the transport and the sync engine.
 #[derive(Clone, Debug, Default)]
 pub struct Progress(Arc<Mutex<ProgressSnapshot>>);
 impl Progress {

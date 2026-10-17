@@ -2,156 +2,56 @@ use mersync_core::{Id, Object, Params};
 use mersync_publisher::publish;
 use mersync_store::Store;
 use mersync_sync::{active_root, export_incremental, sync_snapshot, tree};
+use mersync_testkit::{HttpServer, Response};
 use mersync_transport::{Source, UrlSource};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
-    net::TcpListener,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Duration,
+    sync::{Arc, Mutex},
 };
 
+/// A static store server under `/feed` that logs request paths, with ranges as
+/// `path#a-b,c-d`.
 struct Server {
     url: String,
     requests: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
+    _http: HttpServer,
 }
 impl Server {
-    /// Start a local range-capable HTTP server and record requested paths.
     /// Optionally advance the latest ref after reading it or truncate one matching response.
     fn new(root: PathBuf, advance: Option<Id>, truncate_once: Option<String>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}/feed", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(vec![]));
-        let captured = requests.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = stop.clone();
-        let worker = thread::spawn(move || {
-            let mut truncated = false;
-            while !stopping.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream
-                            .set_read_timeout(Some(Duration::from_secs(2)))
-                            .unwrap();
-                        let mut reader = BufReader::new(stream.try_clone().unwrap());
-                        let mut request = String::new();
-                        reader.read_line(&mut request).unwrap();
-                        assert!(request.starts_with("GET "));
-                        let path = request.split_whitespace().nth(1).unwrap().to_owned();
-                        captured.lock().unwrap().push(path.clone());
-                        let mut range = None;
-                        loop {
-                            let mut header = String::new();
-                            if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
-                                break;
-                            }
-                            let header = header.to_ascii_lowercase();
-                            if let Some(value) = header.trim().strip_prefix("range: bytes=") {
-                                range = Some(
-                                    value
-                                        .split(',')
-                                        .map(|r| {
-                                            let (a, b) = r.split_once('-').unwrap();
-                                            (
-                                                a.parse::<usize>().unwrap(),
-                                                b.parse::<usize>().unwrap(),
-                                            )
-                                        })
-                                        .collect::<Vec<_>>(),
-                                );
-                            }
-                        }
-                        if let Some(ranges) = &range {
-                            captured
-                                .lock()
-                                .unwrap()
-                                .last_mut()
-                                .unwrap()
-                                .push_str(&format!(
-                                    "#{}",
-                                    ranges
-                                        .iter()
-                                        .map(|(a, b)| format!("{a}-{b}"))
-                                        .collect::<Vec<_>>()
-                                        .join(",")
-                                ));
-                        }
-                        let relative = path.strip_prefix("/feed/").unwrap();
-                        assert!(!relative.contains(".."));
-                        match fs::read(root.join(relative)) {
-                            Ok(bytes) => {
-                                let mut content_type = String::new();
-                                let (status, bytes) = match range {
-                                    Some(ranges) if ranges.len() > 1 => {
-                                        content_type =
-                                            "Content-Type: multipart/byteranges; boundary=test\r\n"
-                                                .into();
-                                        let mut body = vec![];
-                                        for (a, b) in ranges {
-                                            write!(
-                                                body,
-                                                "--test\r\nContent-Range: bytes {a}-{b}/{}\r\n\r\n",
-                                                bytes.len()
-                                            )
-                                            .unwrap();
-                                            body.extend_from_slice(&bytes[a..=b]);
-                                            body.extend_from_slice(b"\r\n");
-                                        }
-                                        body.extend_from_slice(b"--test--\r\n");
-                                        ("206 Partial Content", body)
-                                    }
-                                    Some(ranges) => {
-                                        let (a, b) = ranges[0];
-                                        ("206 Partial Content", bytes[a..=b].to_vec())
-                                    }
-                                    None => ("200 OK", bytes),
-                                };
-                                write!(stream,"HTTP/1.1 {status}\r\n{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).unwrap();
-                                if truncate_once.as_ref() == Some(&path) && !truncated {
-                                    truncated = true;
-                                    let _ = stream.write_all(&bytes[..bytes.len() / 2]);
-                                } else {
-                                    let _ = stream.write_all(&bytes);
-                                }
-                                if relative.ends_with("refs/latest")
-                                    && let Some(id) = advance
-                                {
-                                    fs::write(root.join(relative), format!("{id}\n")).unwrap();
-                                }
-                            }
-                            Err(_) => {
-                                write!(stream,"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                            }
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2))
-                    }
-                    Err(e) => panic!("{e}"),
-                }
+        let log = requests.clone();
+        let mut truncated = false;
+        let http = HttpServer::start(move |request| {
+            let mut entry = request.path.clone();
+            if let Some(ranges) = request.ranges() {
+                let spans: Vec<_> = ranges.iter().map(|(a, b)| format!("{a}-{b}")).collect();
+                entry += &format!("#{}", spans.join(","));
             }
+            log.lock().unwrap().push(entry);
+            let relative = request.path.strip_prefix("/feed/").unwrap();
+            assert!(!relative.contains(".."));
+            let Ok(bytes) = fs::read(root.join(relative)) else {
+                return Response::not_found();
+            };
+            let mut response = Response::file(request, bytes);
+            if truncate_once.as_ref() == Some(&request.path) && !truncated {
+                truncated = true;
+                response.truncate = Some(response.body.len() / 2);
+            }
+            if relative.ends_with("refs/latest")
+                && let Some(id) = advance
+            {
+                fs::write(root.join(relative), format!("{id}\n")).unwrap();
+            }
+            response
         });
         Self {
-            url,
+            url: format!("{}/feed", http.url),
             requests,
-            stop,
-            worker: Some(worker),
+            _http: http,
         }
-    }
-}
-impl Drop for Server {
-    /// Signal the test HTTP server to stop and join its worker thread.
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.worker.take().unwrap().join().unwrap();
     }
 }
 /// Generate deterministic pseudorandom bytes for HTTP transfer tests.
@@ -203,16 +103,16 @@ fn static_http_sync_incremental_reuse_ref_pinning_and_retry() {
         );
     }
     assert_eq!(fs::read(out.join("big")).unwrap(), original);
-    let before = http.metrics.chunk_bytes;
+    let before = http.metrics().chunk_bytes;
     let package = t.path().join("delta");
     let report = package.join("changes.json");
-    export_incremental(&mut http, a, b, &state, &package, &report).unwrap();
+    export_incremental(&mut http, a, b, &state, &package).unwrap();
     assert_eq!(fs::read(package.join("files/big")).unwrap(), edited);
     assert!(!package.join("files/stable").exists());
     assert!(!package.join("files/removed").exists());
     assert_eq!(active_root(&out).unwrap(), Some(a));
-    assert!(http.metrics.chunk_bytes - before < edited.len() as u64 / 2);
-    assert!(http.metrics.objects_reused > 0);
+    assert!(http.metrics().chunk_bytes - before < edited.len() as u64 / 2);
+    assert!(http.metrics().objects_reused > 0);
     let json: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
     assert!(
         json["changes"]
@@ -345,7 +245,7 @@ fn coalesced_ranges_prefetch_and_relocation_after_server_gc() {
         assert!(!requests.iter().any(|p| p.ends_with(".lix")));
         // The big file's chunks are contiguous in the pack: one range request.
         let ranges = requests.iter().filter(|p| p.contains(".pack#")).count();
-        let metadata = http.metrics.objects_reused;
+        let metadata = http.metrics().objects_reused;
         assert!(chunks > 30, "{chunks}");
         // Directory children are prefetched together and the big file's chunks
         // take one request, instead of one request per object.
@@ -366,19 +266,11 @@ fn coalesced_ranges_prefetch_and_relocation_after_server_gc() {
     fs::remove_file(src.join("dir/5")).unwrap();
     let b = publish(&src, &repo, Params::default(), false).unwrap();
     assert_eq!(repo.pack_list().unwrap().len(), 2);
-    let before = http.metrics.chunk_bytes;
+    let before = http.metrics().chunk_bytes;
     let package = t.path().join("delta");
-    export_incremental(
-        &mut http,
-        a,
-        b,
-        &state,
-        &package,
-        &package.join("changes.json"),
-    )
-    .unwrap();
+    export_incremental(&mut http, a, b, &state, &package).unwrap();
     assert_eq!(fs::read(package.join("files/big")).unwrap(), edited);
-    assert!(http.metrics.chunk_bytes - before < edited.len() as u64 / 2);
+    assert!(http.metrics().chunk_bytes - before < edited.len() as u64 / 2);
 
     // Server GC rewrites packs; a client with stale cached locations relocates.
     let c = publish(&src, &repo, Params::default(), true).unwrap();
@@ -423,9 +315,9 @@ fn selective_lookup_requires_valid_lookup_and_avoids_unrelated_indexes() {
     let mut http = UrlSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
     assert_eq!(http.data(id, 8).unwrap(), bytes);
     assert!(
-        http.metrics.metadata_bytes < 32 * 1024,
+        http.metrics().metadata_bytes < 32 * 1024,
         "{} metadata bytes",
-        http.metrics.metadata_bytes
+        http.metrics().metadata_bytes
     );
     {
         let requests = server.requests.lock().unwrap();
@@ -440,8 +332,8 @@ fn selective_lookup_requires_valid_lookup_and_avoids_unrelated_indexes() {
     // Location caches persist: another process needs only the pack range.
     let mut warm = UrlSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
     assert_eq!(warm.data(id, 8).unwrap(), bytes);
-    assert_eq!(warm.metrics.metadata_bytes, 0);
-    assert_eq!(warm.metrics.requests, 1);
+    assert_eq!(warm.metrics().metadata_bytes, 0);
+    assert_eq!(warm.metrics().requests, 1);
     // Missing lookup metadata must fail, even when complete indexes are available.
     let reference = fs::read(repo.root.join(mersync_store::LOOKUP_REF)).unwrap();
     fs::remove_file(repo.root.join(mersync_store::LOOKUP_REF)).unwrap();
@@ -534,9 +426,9 @@ fn cold_sync_batches_across_files_and_incremental_sync_stays_small() {
             );
         }
     }
-    let cold_requests = http.metrics.requests;
+    let cold_requests = http.metrics().requests;
     let cold_bytes =
-        http.metrics.metadata_bytes + http.metrics.chunk_bytes + http.metrics.prefetch_bytes;
+        http.metrics().metadata_bytes + http.metrics().chunk_bytes + http.metrics().prefetch_bytes;
     assert!(
         cold_requests < 50,
         "{cold_requests} requests for 2000 files"
@@ -564,13 +456,13 @@ fn cold_sync_batches_across_files_and_incremental_sync_stays_small() {
         b"small update"
     );
     let bytes =
-        http.metrics.metadata_bytes + http.metrics.chunk_bytes + http.metrics.prefetch_bytes;
+        http.metrics().metadata_bytes + http.metrics().chunk_bytes + http.metrics().prefetch_bytes;
     assert!(bytes < 256 * 1024, "{bytes} incremental bytes");
     let requests = server.requests.lock().unwrap();
     assert!(!requests[before..].iter().any(|p| p.ends_with(".idx")));
     eprintln!(
         "incremental sync: {} requests, {bytes} bytes",
-        http.metrics.requests
+        http.metrics().requests
     );
 }
 
@@ -640,8 +532,8 @@ fn interrupted_http_sync_resumes_completed_download_batches() {
     resumed.observe_progress(progress.clone());
     sync_snapshot(&mut resumed, target, &state, &out).unwrap();
     assert!(progress.snapshot().resumed_bytes >= 8 * 1024 * 1024);
-    assert!(resumed.metrics.chunk_bytes < 13 * 1024 * 1024);
-    assert_eq!(resumed.metrics.prefetch_bytes, 0);
+    assert!(resumed.metrics().chunk_bytes < 13 * 1024 * 1024);
+    assert_eq!(resumed.metrics().prefetch_bytes, 0);
     assert_eq!(fs::read(out.join("large")).unwrap(), bytes);
     assert_eq!(active_root(&out).unwrap(), Some(target));
     assert!(!state.join("downloads.db").exists());

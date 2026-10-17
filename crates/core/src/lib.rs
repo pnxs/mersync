@@ -63,6 +63,11 @@ impl TryFrom<String> for Id {
         s.parse()
     }
 }
+impl From<blake3::Hash> for Id {
+    fn from(h: blake3::Hash) -> Self {
+        Self(*h.as_bytes())
+    }
+}
 impl From<Id> for String {
     fn from(id: Id) -> String {
         id.to_string()
@@ -74,10 +79,20 @@ pub fn hash(tag: &str, bytes: &[u8]) -> Id {
     h.update(tag.as_bytes());
     h.update(b"\0v1\0");
     h.update(bytes);
-    Id(*h.finalize().as_bytes())
+    h.finalize().into()
 }
 pub fn data_id(bytes: &[u8]) -> Id {
     hash("data", bytes)
+}
+/// Check that `bytes` is the content chunk `id` of exactly `length` bytes.
+pub fn check_chunk(id: Id, length: u64, bytes: &[u8]) -> Result<()> {
+    if length > MAX_CHUNK as u64 {
+        return Err(invalid("chunk length limit"));
+    }
+    if bytes.len() as u64 != length || data_id(bytes) != id {
+        return Err(invalid("chunk digest/length mismatch"));
+    }
+    Ok(())
 }
 pub fn file_hasher() -> blake3::Hasher {
     blake3::Hasher::new()
@@ -103,11 +118,14 @@ pub fn page_boundary(key: &[u8], level: usize) -> bool {
     u32::from_be_bytes(b.as_bytes()[..4].try_into().unwrap()) % PAGE_TARGET == 0
 }
 /// A relative path of valid names, as used by entries of flattened directories.
-pub fn path_valid(path: &str) -> Result<()> {
-    if path.split('/').count() > MAX_DEPTH + 1 {
-        return Err(invalid("path too deep"));
+fn path_valid(path: &str) -> Result<()> {
+    for (depth, name) in path.split('/').enumerate() {
+        if depth > MAX_DEPTH {
+            return Err(invalid("path too deep"));
+        }
+        name_valid(name)?;
     }
-    path.split('/').try_for_each(name_valid)
+    Ok(())
 }
 pub fn name_valid(name: &str) -> Result<()> {
     if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
@@ -152,6 +170,15 @@ pub struct Metadata {
     pub mtime: Option<(i64, u32)>,
 }
 impl Metadata {
+    /// The metadata mersync records for a file or directory: execute bits for files,
+    /// and the modification time if `timestamps` is set.
+    pub fn selected(m: &std::fs::Metadata, timestamps: bool, file: bool) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            executable: if file { m.mode() & 0o111 } else { 0 },
+            mtime: timestamps.then_some((m.mtime(), m.mtime_nsec() as u32)),
+        }
+    }
     fn validate(&self) -> Result<()> {
         if self.executable & !0o111 != 0 || self.mtime.is_some_and(|(_, n)| n >= 1_000_000_000) {
             return Err(invalid("invalid selected metadata"));
@@ -224,19 +251,19 @@ impl Object {
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let mut bytes = Vec::new();
-        encode_value(&self.value(), &mut bytes);
+        self.write(&mut bytes);
         if bytes.len() > MAX_METADATA {
             return Err(invalid("metadata size limit"));
         }
         Ok(bytes)
     }
-    pub fn id(&self) -> Result<Id> {
-        Ok(hash(self.tag(), &self.encode()?))
+    /// The canonical encoding and the ID it is stored under.
+    pub fn encode_with_id(&self) -> Result<(Vec<u8>, Id)> {
+        let bytes = self.encode()?;
+        let id = hash(self.tag(), &bytes);
+        Ok((bytes, id))
     }
     pub fn decode(bytes: &[u8], expected: Id) -> Result<Self> {
-        if bytes.len() > MAX_METADATA {
-            return Err(invalid("metadata size limit"));
-        }
         let v = decode_value(bytes)?;
         let obj = Self::from_value(v)?;
         obj.validate()?;
@@ -263,12 +290,10 @@ impl Object {
                 for e in entries {
                     path_valid(&e.name)?;
                     if let Some(anchor) = &e.hardlink {
-                        if e.kind != Kind::File || anchor.split('/').count() > MAX_DEPTH + 1 {
+                        if e.kind != Kind::File {
                             return Err(invalid("invalid hardlink entry"));
                         }
-                        for component in anchor.split('/') {
-                            name_valid(component)?;
-                        }
+                        path_valid(anchor)?;
                     }
                     if last.is_some_and(|l| l >= e.name.as_str()) {
                         return Err(invalid("unsorted/duplicate directory entries"));
@@ -322,98 +347,99 @@ impl Object {
             Self::ChunkListNode { branches, .. } => branches.iter().map(|b| b.id).collect(),
         }
     }
-    fn value(&self) -> Value {
+    /// Write the canonical CBOR map: schema version, type, then the variant's fields.
+    fn write(&self, out: &mut Vec<u8>) {
         let (typ, fields) = match self {
+            Self::Directory { .. } => (1, 3),
+            Self::File { .. } => (2, 5),
+            Self::ChunkListNode { .. } => (3, 2),
+            Self::Snapshot { .. } => (4, 3),
+        };
+        head(5, 2 + fields, out);
+        for (key, value) in [(0, SCHEMA_VERSION), (1, typ)] {
+            head(0, key, out);
+            head(0, value, out);
+        }
+        let mut key = 2;
+        let mut field = |out: &mut Vec<u8>| {
+            head(0, key, out);
+            key += 1;
+        };
+        match self {
             Self::Directory {
                 metadata,
                 entries,
                 pages,
-            } => (
-                1,
-                vec![
-                    meta_value(metadata),
-                    Value::Array(
-                        entries
-                            .iter()
-                            .map(|e| {
-                                Value::Array(vec![
-                                    Value::Text(e.name.clone()),
-                                    Value::UInt(match e.kind {
-                                        Kind::Directory => 1,
-                                        Kind::File => 2,
-                                    }),
-                                    id_value(e.id),
-                                    e.hardlink.clone().map(Value::Text).unwrap_or(Value::Null),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                    Value::Array(pages.iter().map(|id| id_value(*id)).collect()),
-                ],
-            ),
+            } => {
+                field(out);
+                put_meta(metadata, out);
+                field(out);
+                head(4, entries.len() as u64, out);
+                for e in entries {
+                    head(4, 4, out);
+                    put_text(&e.name, out);
+                    let kind = match e.kind {
+                        Kind::Directory => 1,
+                        Kind::File => 2,
+                    };
+                    head(0, kind, out);
+                    put_id(e.id, out);
+                    put_opt(e.hardlink.as_deref(), put_text, out);
+                }
+                field(out);
+                head(4, pages.len() as u64, out);
+                for &id in pages {
+                    put_id(id, out);
+                }
+            }
             Self::File {
                 size,
                 digest,
                 tree,
                 params,
                 metadata,
-            } => (
-                2,
-                vec![
-                    Value::UInt(*size),
-                    id_value(*digest),
-                    tree.map(id_value).unwrap_or(Value::Null),
-                    params_value(*params),
-                    meta_value(metadata),
-                ],
-            ),
-            Self::ChunkListNode { leaves, branches } => (
-                3,
-                vec![
-                    Value::Array(
-                        leaves
-                            .iter()
-                            .map(|c| Value::Array(vec![id_value(c.id), Value::UInt(c.length)]))
-                            .collect(),
-                    ),
-                    Value::Array(
-                        branches
-                            .iter()
-                            .map(|b| {
-                                Value::Array(vec![
-                                    id_value(b.id),
-                                    Value::UInt(b.bytes),
-                                    Value::UInt(b.chunks),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ],
-            ),
+            } => {
+                field(out);
+                head(0, *size, out);
+                field(out);
+                put_id(*digest, out);
+                field(out);
+                put_opt(*tree, put_id, out);
+                field(out);
+                put_params(*params, out);
+                field(out);
+                put_meta(metadata, out);
+            }
+            Self::ChunkListNode { leaves, branches } => {
+                field(out);
+                head(4, leaves.len() as u64, out);
+                for c in leaves {
+                    head(4, 2, out);
+                    put_id(c.id, out);
+                    head(0, c.length, out);
+                }
+                field(out);
+                head(4, branches.len() as u64, out);
+                for b in branches {
+                    head(4, 3, out);
+                    put_id(b.id, out);
+                    head(0, b.bytes, out);
+                    head(0, b.chunks, out);
+                }
+            }
             Self::Snapshot {
                 root,
                 params,
                 hardlinks,
-            } => (
-                4,
-                vec![
-                    id_value(*root),
-                    params_value(*params),
-                    Value::UInt(u64::from(*hardlinks)),
-                ],
-            ),
-        };
-        Value::Map(
-            [(0, Value::UInt(SCHEMA_VERSION)), (1, Value::UInt(typ))]
-                .into_iter()
-                .chain(
-                    fields
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, v)| (i as u64 + 2, v)),
-                )
-                .collect(),
-        )
+            } => {
+                field(out);
+                put_id(*root, out);
+                field(out);
+                put_params(*params, out);
+                field(out);
+                head(0, u64::from(*hardlinks), out);
+            }
+        }
     }
     fn from_value(v: Value) -> Result<Self> {
         let Value::Map(fields) = v else {
@@ -512,7 +538,7 @@ impl Object {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Value {
+enum Value {
     UInt(u64),
     Negative(u64),
     Bytes(Vec<u8>),
@@ -520,9 +546,6 @@ pub enum Value {
     Array(Vec<Value>),
     Map(Vec<(u64, Value)>),
     Null,
-}
-fn id_value(id: Id) -> Value {
-    Value::Bytes(id.0.to_vec())
 }
 fn parse_id(v: Value) -> Result<Id> {
     let Value::Bytes(b) = v else {
@@ -547,13 +570,40 @@ fn array(v: Value) -> Result<Vec<Value>> {
 fn fixed<const N: usize>(v: Value) -> Result<[Value; N]> {
     array(v)?.try_into().map_err(|_| invalid("array arity"))
 }
-fn params_value(p: Params) -> Value {
-    Value::Array(vec![
-        Value::UInt(p.version),
-        Value::UInt(p.min),
-        Value::UInt(p.max),
-        Value::UInt(p.mask_bits),
-    ])
+fn put_id(id: Id, out: &mut Vec<u8>) {
+    head(2, 32, out);
+    out.extend(id.0);
+}
+fn put_text(s: &str, out: &mut Vec<u8>) {
+    head(3, s.len() as u64, out);
+    out.extend(s.as_bytes());
+}
+fn put_opt<T>(v: Option<T>, put: fn(T, &mut Vec<u8>), out: &mut Vec<u8>) {
+    match v {
+        Some(v) => put(v, out),
+        None => out.push(0xf6),
+    }
+}
+fn put_params(p: Params, out: &mut Vec<u8>) {
+    head(4, 4, out);
+    for n in [p.version, p.min, p.max, p.mask_bits] {
+        head(0, n, out);
+    }
+}
+fn put_meta(m: &Metadata, out: &mut Vec<u8>) {
+    head(4, 3, out);
+    head(0, u64::from(m.executable), out);
+    match m.mtime {
+        Some((s, n)) => {
+            if s >= 0 {
+                head(0, s as u64, out);
+            } else {
+                head(1, (-1 - s) as u64, out);
+            }
+            head(0, u64::from(n), out);
+        }
+        None => out.extend([0xf6, 0xf6]),
+    }
 }
 fn parse_params(v: Value) -> Result<Params> {
     let [a, b, c, d] = fixed::<4>(v)?;
@@ -563,23 +613,6 @@ fn parse_params(v: Value) -> Result<Params> {
         max: uint(c)?,
         mask_bits: uint(d)?,
     })
-}
-fn meta_value(m: &Metadata) -> Value {
-    Value::Array(vec![
-        Value::UInt(m.executable as u64),
-        m.mtime
-            .map(|(s, _)| {
-                if s >= 0 {
-                    Value::UInt(s as u64)
-                } else {
-                    Value::Negative((-1_i128 - s as i128) as u64)
-                }
-            })
-            .unwrap_or(Value::Null),
-        m.mtime
-            .map(|(_, n)| Value::UInt(n as u64))
-            .unwrap_or(Value::Null),
-    ])
 }
 fn parse_meta(v: Value) -> Result<Metadata> {
     let [e, s, n] = fixed::<3>(v)?;
@@ -621,7 +654,8 @@ fn head(major: u8, n: u64, out: &mut Vec<u8>) {
         out.extend(n.to_be_bytes())
     }
 }
-pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
+#[cfg(test)]
+fn encode_value(v: &Value, out: &mut Vec<u8>) {
     match v {
         Value::UInt(n) => head(0, *n, out),
         Value::Negative(n) => head(1, *n, out),
@@ -649,7 +683,7 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
         Value::Null => out.push(0xf6),
     }
 }
-pub fn decode_value(bytes: &[u8]) -> Result<Value> {
+fn decode_value(bytes: &[u8]) -> Result<Value> {
     struct Parser<'a> {
         b: &'a [u8],
         i: usize,
@@ -801,7 +835,10 @@ mod tests {
             hardlinks: false,
         };
         let b = o.encode().unwrap();
-        assert_eq!(Object::decode(&b, o.id().unwrap()).unwrap(), o);
+        assert_eq!(
+            Object::decode(&b, o.encode_with_id().unwrap().1).unwrap(),
+            o
+        );
         assert!(Object::decode(&b, Id([0; 32])).is_err());
         assert_eq!(b[2], SCHEMA_VERSION as u8);
         let mut bad = b.clone();
@@ -823,7 +860,7 @@ mod tests {
         };
         let bytes = directory.encode().unwrap();
         assert_eq!(
-            Object::decode(&bytes, directory.id().unwrap()).unwrap(),
+            Object::decode(&bytes, directory.encode_with_id().unwrap().1).unwrap(),
             directory
         );
         // A file in the deepest allowed directory has MAX_DEPTH + 1 components.
@@ -866,6 +903,74 @@ mod tests {
             pages: vec![],
         };
         assert!(directory.encode().is_err());
+    }
+    #[test]
+    fn edge_objects_roundtrip() {
+        let meta = |mtime| Metadata {
+            executable: 0o111,
+            mtime,
+        };
+        let objects = [
+            Object::Directory {
+                metadata: meta(Some((i64::MIN, 999_999_999))),
+                entries: (0..FANOUT)
+                    .map(|i| Entry {
+                        name: format!("{i:04}é"),
+                        kind: if i % 2 == 0 {
+                            Kind::File
+                        } else {
+                            Kind::Directory
+                        },
+                        id: Id([i as u8; 32]),
+                        hardlink: (i % 2 == 0).then(|| "a/b".into()),
+                    })
+                    .collect(),
+                pages: vec![],
+            },
+            Object::Directory {
+                metadata: meta(Some((-1, 0))),
+                entries: vec![],
+                pages: vec![Id([1; 32]), Id([2; 32])],
+            },
+            Object::File {
+                size: u64::MAX,
+                digest: Id([3; 32]),
+                tree: Some(Id([4; 32])),
+                params: Params::default(),
+                metadata: meta(Some((i64::MAX, 1))),
+            },
+            Object::File {
+                size: 0,
+                digest: Id([3; 32]),
+                tree: None,
+                params: Params::default(),
+                metadata: meta(None),
+            },
+            Object::ChunkListNode {
+                leaves: vec![Chunk {
+                    id: Id([5; 32]),
+                    length: 70_000,
+                }],
+                branches: vec![],
+            },
+            Object::ChunkListNode {
+                leaves: vec![],
+                branches: vec![Branch {
+                    id: Id([6; 32]),
+                    bytes: 1 << 40,
+                    chunks: 256,
+                }],
+            },
+            Object::Snapshot {
+                root: Id([7; 32]),
+                params: Params::default(),
+                hardlinks: true,
+            },
+        ];
+        for o in objects {
+            let (bytes, id) = o.encode_with_id().unwrap();
+            assert_eq!(Object::decode(&bytes, id).unwrap(), o);
+        }
     }
     #[test]
     fn paths() {

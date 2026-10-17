@@ -75,10 +75,7 @@ impl Downloads {
                 .prepare_cached("INSERT OR REPLACE INTO chunks VALUES (?1,?2)")
                 .map_err(sql)?;
             for (&(id, length), bytes) in wanted.iter().zip(bytes) {
-                if length > MAX_CHUNK as u64 || bytes.len() as u64 != length || data_id(bytes) != id
-                {
-                    return Err(invalid("downloaded chunk digest/length mismatch"));
-                }
+                mersync_core::check_chunk(id, length, bytes)?;
                 insert.execute(params![&id.0[..], bytes]).map_err(sql)?;
             }
         }

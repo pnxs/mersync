@@ -10,7 +10,7 @@ pub const MAX_LOOKUP_BYTES: usize = 1 + LEAF_ENTRIES * RECORD;
 pub fn lookup_url(id: Id) -> String {
     format!("v1/lookup/{:02x}/{id}.lix", id.0[0])
 }
-pub fn lookup_id(bytes: &[u8]) -> Id {
+fn lookup_id(bytes: &[u8]) -> Id {
     mersync_core::hash("pack-lookup", bytes)
 }
 pub fn parse_lookup_ref(bytes: &[u8]) -> Result<(Id, Id)> {
@@ -26,11 +26,11 @@ pub fn parse_lookup_ref(bytes: &[u8]) -> Result<(Id, Id)> {
 #[derive(Debug)]
 pub enum LookupNode {
     Leaf(Vec<(Id, Location)>),
-    Branch([Option<Id>; 16]),
+    Branch(Box<[Option<Id>; 16]>),
 }
 impl LookupNode {
     pub fn slot(id: Id, depth: usize) -> usize {
-        if depth % 2 == 0 {
+        if depth.is_multiple_of(2) {
             (id.0[depth / 2] >> 4) as usize
         } else {
             (id.0[depth / 2] & 15) as usize
@@ -51,13 +51,7 @@ impl LookupNode {
                         offset: u64::from_be_bytes(r[64..72].try_into().unwrap()),
                         length: u32::from_be_bytes(r[72..].try_into().unwrap()),
                     };
-                    if loc.length == 0
-                        || loc.length as usize
-                            > mersync_core::MAX_METADATA.max(mersync_core::MAX_CHUNK)
-                        || loc
-                            .offset
-                            .checked_add(loc.length as u64)
-                            .is_none_or(|n| n > crate::pack::MAX_PACK_BYTES)
+                    if !loc.valid(crate::pack::MAX_PACK_BYTES)
                         || entries.last().is_some_and(|(last, _)| *last >= id)
                     {
                         return Err(bad());
@@ -75,7 +69,7 @@ impl LookupNode {
                         _ => return Err(bad()),
                     }
                 }
-                Ok(Self::Branch(children))
+                Ok(Self::Branch(Box::new(children)))
             }
             _ => Err(bad()),
         }
@@ -94,7 +88,7 @@ impl LookupNode {
             }
             Self::Branch(children) => {
                 bytes.push(b'B');
-                for child in children {
+                for child in children.iter() {
                     bytes.push(u8::from(child.is_some()));
                     bytes.extend_from_slice(&child.unwrap_or(Id([0; 32])).0);
                 }
@@ -142,7 +136,7 @@ impl Store {
                 }
                 ([None; 16], entries)
             }
-            LookupNode::Branch(children) => (children, entries.to_vec()),
+            LookupNode::Branch(children) => (*children, entries.to_vec()),
         };
         if depth == 64 {
             return Err(invalid("lookup depth limit"));
@@ -156,11 +150,15 @@ impl Store {
                 children[slot] = Some(self.insert_lookup(children[slot], group, depth + 1)?);
             }
         }
-        self.write_lookup(LookupNode::Branch(children))
+        self.write_lookup(LookupNode::Branch(Box::new(children)))
     }
-    pub(super) fn commit_lookup(&self, root: Id) -> Result<()> {
+    /// The generation lookup pages are valid for: a digest of the published index list.
+    fn lookup_generation(&self) -> Result<Id> {
         let list = bounded_read(&self.root.join(INDEX_LIST), crate::MAX_INDEX_LIST_BYTES)?;
-        let generation = mersync_core::hash("lookup-generation", &list);
+        Ok(mersync_core::hash("lookup-generation", &list))
+    }
+    fn commit_lookup(&self, root: Id) -> Result<()> {
+        let generation = self.lookup_generation()?;
         atomic_write(
             &self.root.join(LOOKUP_REF),
             format!("{generation}\n{root}\n").as_bytes(),
@@ -190,8 +188,7 @@ impl Store {
     }
     /// Recover after an interrupted publication.
     pub(super) fn ensure_lookup(&self) -> Result<Id> {
-        let list = bounded_read(&self.root.join(INDEX_LIST), crate::MAX_INDEX_LIST_BYTES)?;
-        let generation = mersync_core::hash("lookup-generation", &list);
+        let generation = self.lookup_generation()?;
         match bounded_read(&self.root.join(LOOKUP_REF), 130) {
             Ok(bytes) => {
                 let (old, root) = parse_lookup_ref(&bytes)?;
@@ -219,7 +216,7 @@ impl Store {
                 continue;
             }
             if let LookupNode::Branch(children) = self.read_lookup(id)? {
-                pending.extend(children.into_iter().flatten().map(|id| (id, depth + 1)));
+                pending.extend(children.iter().flatten().map(|&id| (id, depth + 1)));
             }
         }
         let dir = self.root.join("v1/lookup");
@@ -373,7 +370,7 @@ mod tests {
         assert!(LookupNode::decode(&bytes, lookup_id(&bytes)).is_err());
         let oversized = vec![b'L'; MAX_LOOKUP_BYTES + RECORD];
         assert!(LookupNode::decode(&oversized, lookup_id(&oversized)).is_err());
-        let mut branch = LookupNode::Branch([None; 16]).encode();
+        let mut branch = LookupNode::Branch(Box::new([None; 16])).encode();
         branch[1] = 2;
         assert!(LookupNode::decode(&branch, lookup_id(&branch)).is_err());
         assert!(parse_lookup_ref(b"bad").is_err());

@@ -9,7 +9,6 @@ rust-version.workspace = true
 mersync-core.workspace = true
 mersync-chunker.workspace = true
 mersync-store.workspace = true
-mersync-publisher.workspace = true
 mersync-transport.workspace = true
 serde_json.workspace = true
 serde.workspace = true
@@ -17,5 +16,6 @@ filetime.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+mersync-publisher.workspace = true
 mersync-testkit.workspace = true
 tempfile.workspace = true

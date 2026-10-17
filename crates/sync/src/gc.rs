@@ -1,5 +1,5 @@
 use mersync_core::{Id, MAX_DEPTH, Object, Result, invalid};
-use mersync_store::{Store, ensure_dir, unique};
+use mersync_store::Store;
 use std::{fs::File, path::Path};
 
 /// Mark everything reachable from `id`, one marker file per object so memory stays
@@ -39,14 +39,9 @@ pub fn check_snapshot(store: &Store, id: Id) -> Result<()> {
     if !matches!(store.object(id)?, Object::Snapshot { .. }) {
         return Err(invalid("expected Snapshot"));
     }
-    let marks = store
-        .root
-        .join("private/tmp")
-        .join(format!("check-{}", unique()));
-    ensure_dir(&marks)?;
-    let result = mark(store, id, &marks, 0);
-    std::fs::remove_dir_all(marks)?;
-    result
+    let marks = store.temp_dir("check")?;
+    mark(store, id, marks.path(), 0)?;
+    marks.close()
 }
 /// Collect objects unreachable from retained roots and `latest` (store) or from
 /// retained roots (metadata cache).
@@ -62,30 +57,21 @@ pub fn collect(store: &Store, dry_run: bool) -> Result<GcResult> {
     if store.is_metadata() {
         return collect_database(store, dry_run);
     }
-    let marks = store
-        .root
-        .join("private/tmp")
-        .join(format!("gc-{}", unique()));
-    ensure_dir(&marks)?;
-    let result = (|| {
-        let mut roots = store.retained()?;
-        roots.extend(store.named_refs()?.into_iter().map(|r| r.snapshot));
-        if store.has_latest() {
-            roots.push(store.latest()?);
-        }
-        for id in roots {
-            mark(store, id, &marks, 0)?;
-        }
-        let (objects, bytes) =
-            store.sweep_packs(|id| Ok(marks.join(id.to_string()).exists()), dry_run)?;
-        Ok(GcResult {
-            objects,
-            bytes,
-            dry_run,
-        })
-    })();
-    std::fs::remove_dir_all(marks)?;
-    result
+    let marks = store.temp_dir("gc")?;
+    let mut roots = store.retained()?;
+    roots.extend(store.named_refs()?.into_iter().map(|r| r.snapshot));
+    roots.extend(store.latest_opt()?);
+    for id in roots {
+        mark(store, id, marks.path(), 0)?;
+    }
+    let marked = |id: Id| Ok(marks.path().join(id.to_string()).exists());
+    let (objects, bytes) = store.sweep_packs(marked, dry_run)?;
+    marks.close()?;
+    Ok(GcResult {
+        objects,
+        bytes,
+        dry_run,
+    })
 }
 /// Remove unreachable cached metadata after a sync. The caller holds the cache lock.
 /// Skip collection below the minimum cache size or until the object count has doubled

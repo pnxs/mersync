@@ -1,3 +1,4 @@
+use crate::fmt::{bytes, rate};
 use mersync_transport::{Progress, ProgressSnapshot};
 use std::{
     io::{self, IsTerminal, Write},
@@ -101,28 +102,21 @@ impl Reporter {
         let worker = thread::spawn(move || {
             let started = Instant::now();
             let mut previous = (started, 0);
+            let mut finished = false;
             loop {
                 let now = Instant::now();
                 let s = progress.snapshot();
                 let total = s.transferred_bytes();
                 let seconds = now.duration_since(previous.0).as_secs_f64();
                 let recent = total.saturating_sub(previous.1) as f64 / seconds.max(0.001);
-                let elapsed = now.duration_since(started);
-                let line = format_line(&s, elapsed, recent, local);
+                let line = format_line(&s, now.duration_since(started), recent, local);
                 // Broken stderr must not abort an otherwise valid sync.
-                show(&line, false);
-                previous = (now, total);
-                if receive.recv_timeout(Duration::from_secs(2)).is_ok() {
-                    let s = progress.snapshot();
-                    let now = Instant::now();
-                    let recent = s.transferred_bytes().saturating_sub(previous.1) as f64
-                        / now.duration_since(previous.0).as_secs_f64().max(0.001);
-                    show(
-                        &format_line(&s, now.duration_since(started), recent, local),
-                        true,
-                    );
+                show(&line, finished);
+                if finished {
                     break;
                 }
+                previous = (now, total);
+                finished = receive.recv_timeout(Duration::from_secs(2)).is_ok();
             }
         });
         Self {
@@ -139,13 +133,10 @@ impl Drop for Reporter {
         }
     }
 }
-fn rate(n: f64) -> String {
-    format!("{}/s", super::bytes(n.max(0.0) as u64))
-}
 fn format_line(s: &ProgressSnapshot, elapsed: Duration, recent: f64, local: bool) -> String {
     let changes = match (s.changed_files, s.changed_file_bytes) {
-        (Some(files), Some(bytes)) => {
-            format!("{files} changed files ({} full size)", super::bytes(bytes))
+        (Some(files), Some(size)) => {
+            format!("{files} changed files ({} full size)", bytes(size))
         }
         _ => "discovering changes".into(),
     };
@@ -155,14 +146,14 @@ fn format_line(s: &ProgressSnapshot, elapsed: Duration, recent: f64, local: bool
         elapsed.as_secs_f64(),
         s.phase,
         changes,
-        super::bytes(total),
+        bytes(total),
         if local { "read" } else { "received" },
-        super::bytes(s.metadata_bytes),
+        bytes(s.metadata_bytes),
         rate(recent),
         rate(total as f64 / elapsed.as_secs_f64().max(0.001)),
-        super::bytes(s.written_bytes),
-        super::bytes(s.reused_bytes),
-        super::bytes(s.resumed_bytes),
+        bytes(s.written_bytes),
+        bytes(s.reused_bytes),
+        bytes(s.resumed_bytes),
         s.requests,
     )
 }

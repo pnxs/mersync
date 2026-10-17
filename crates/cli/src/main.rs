@@ -1,18 +1,21 @@
 mod auth;
+mod diff;
+mod fmt;
 mod progress;
 mod store;
+mod tree;
 
-use bytesize::ByteSize;
 use clap::{Parser, Subcommand};
+use fmt::{bytes, elapsed, plural, rate, transfer};
 use mersync_core::{Id, Kind, Object, OrInvalid, Result, invalid};
 use mersync_store::{Store, ensure_dir, lock};
-use mersync_sync::{Config, STATE_DIR, tree::Operation};
-use mersync_transport::{AuthConfig, Metrics, Source, UrlSource, check_url, check_url_with_auth};
+use mersync_sync::{Config, STATE_DIR, pending_sync, resolve_target};
+use mersync_transport::{AuthConfig, ProgressEvent, Source, UrlSource, check_url_with_auth};
 use serde_json::json;
 use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tracing_subscriber::{EnvFilter, filter::LevelFilter, fmt::time::uptime};
 
@@ -67,11 +70,8 @@ enum Command {
         /// Snapshot hash or named ref to install instead of the latest one.
         #[arg(long, default_value = "latest")]
         target: String,
-        /// Permit a plain http:// URL.
-        #[arg(long)]
-        allow_http: bool,
         #[command(flatten)]
-        auth: auth::AuthOptions,
+        remote: auth::RemoteOptions,
     },
     /// Prepare a directory without syncing, or change the store it follows.
     Init {
@@ -80,11 +80,8 @@ enum Command {
         /// Store URL that `mersync sync` uses.
         #[arg(long)]
         url: Option<String>,
-        /// Permit a plain http:// URL.
-        #[arg(long)]
-        allow_http: bool,
         #[command(flatten)]
-        auth: auth::AuthOptions,
+        remote: auth::RemoteOptions,
     },
     /// Bring the current mersync directory up to date with its store.
     Sync {
@@ -136,9 +133,10 @@ enum Command {
         /// File or directory to show [default: the whole tree]. Inside a mersync
         /// directory it is relative to the current directory; with --store, to the root.
         path: Option<PathBuf>,
-        /// Snapshot hash [default: the installed snapshot, or the store's latest].
+        /// Snapshot hash or named ref [default: the installed snapshot, or the store's
+        /// latest].
         #[arg(long)]
-        snapshot: Option<Id>,
+        snapshot: Option<String>,
         /// Read a store directory instead of the current mersync directory's store.
         #[arg(long)]
         store: Option<PathBuf>,
@@ -236,7 +234,7 @@ impl Workdir {
         })
     }
 
-    /// Returns the configured source URL
+    /// A source for the configured store, caching metadata in the state directory.
     fn source(&self) -> Result<UrlSource> {
         let url = self.config.url.as_deref().ok_or_else(|| {
             invalid("no store configured; run `mersync init --url URL` in this directory")
@@ -246,51 +244,6 @@ impl Workdir {
             Store::metadata(&self.state)?,
             self.config.allow_http,
             &self.config.auth,
-        )
-    }
-}
-
-fn resolve_target(source: &mut UrlSource, target: &str) -> Result<Id> {
-    if target == "latest" {
-        source.latest()
-    } else {
-        match target.parse() {
-            Ok(id) => Ok(id),
-            Err(_) => source.named_target(target),
-        }
-    }
-}
-
-fn bytes(n: u64) -> String {
-    ByteSize(n).display().iec().to_string()
-}
-
-fn elapsed(started: Instant) -> humantime::FormattedDuration {
-    let duration = started.elapsed();
-    humantime::format_duration(Duration::new(
-        duration.as_secs(),
-        duration.subsec_millis() * 1_000_000,
-    ))
-}
-
-fn plural(n: u64, word: &str) -> String {
-    match (n, word.strip_suffix('y')) {
-        (1, _) => format!("{n} {word}"),
-        (_, Some(stem)) => format!("{n} {stem}ies"),
-        (_, None) => format!("{n} {word}s"),
-    }
-}
-
-/// One line describing network use; local file:// stores make no requests.
-fn transfer(m: &Metrics) -> String {
-    let total = m.metadata_bytes + m.chunk_bytes + m.prefetch_bytes;
-    if m.requests == 0 {
-        format!("{} read from the store", bytes(total))
-    } else {
-        format!(
-            "{} downloaded in {}",
-            bytes(total),
-            plural(m.requests, "request")
         )
     }
 }
@@ -322,30 +275,30 @@ fn sync(out: &Output, dir: &Workdir, target: &str, started: Instant) -> Result<(
     let mut source = dir.source()?;
     let _guard = source.cache.writer_lock()?;
     let stats = mersync_transport::Progress::default();
-    stats.record(mersync_transport::ProgressEvent::Phase("resolving target"));
+    stats.record(ProgressEvent::Phase("resolving target"));
     source.observe_progress(stats.clone());
     let reporter = (!out.no_progress && !out.quiet && !out.json).then(|| {
-        progress::Reporter::start(
-            stats.clone(),
-            dir.config
-                .url
-                .as_deref()
-                .is_some_and(|url| url.starts_with("file:")),
-        )
+        let local = dir
+            .config
+            .url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("file:"));
+        progress::Reporter::start(stats.clone(), local)
     });
     let target = resolve_target(&mut source, target)?;
-    stats.record(mersync_transport::ProgressEvent::Phase("checking snapshot"));
+    stats.record(ProgressEvent::Phase("checking snapshot"));
     let result = mersync_sync::sync_snapshot(&mut source, target, &dir.state, &dir.output)?;
-    stats.record(mersync_transport::ProgressEvent::Phase("cache cleanup"));
+    stats.record(ProgressEvent::Phase("cache cleanup"));
     mersync_sync::gc::collect_metadata_locked(&source.cache)?;
     if result.unchanged {
-        stats.record(mersync_transport::ProgressEvent::Changes { files: 0, bytes: 0 });
+        stats.record(ProgressEvent::Changes { files: 0, bytes: 0 });
     }
-    stats.record(mersync_transport::ProgressEvent::Phase("complete"));
+    stats.record(ProgressEvent::Phase("complete"));
     drop(reporter);
-    let m = &source.metrics;
+    let m = source.metrics();
+    let progress = stats.snapshot();
     out.emit(
-        json!({"result": result, "http": m, "progress": stats.snapshot(), "seconds": started.elapsed().as_secs_f64()}),
+        json!({"result": result, "http": m, "progress": progress, "seconds": started.elapsed().as_secs_f64()}),
         || {
             let path = dir.output.display();
             if result.unchanged {
@@ -355,11 +308,16 @@ fn sync(out: &Output, dir: &Workdir, target: &str, started: Instant) -> Result<(
                 None => format!("Installed {target} into {path}\n"),
                 Some(previous) => format!("Updated {path} to {target}\n  from      {previous}\n"),
             };
+            let average =
+                progress.transferred_bytes() as f64 / started.elapsed().as_secs_f64().max(0.001);
             s += &format!(
-                "  changes   {}, {} written\n  transfer  {}\n  time      {}\n",
+                "  changes   {}, {} written\n  transfer  {} ({} average), {} reused locally, {} resumed\n  time      {}\n",
                 plural(result.changed_files, "file"),
                 bytes(result.bytes_written),
-                format_args!("{} ({}/s average), {} reused locally, {} resumed", transfer(m), bytes((stats.snapshot().transferred_bytes() as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64), bytes(stats.snapshot().reused_bytes), bytes(stats.snapshot().resumed_bytes)),
+                transfer(&m),
+                rate(average),
+                bytes(progress.reused_bytes),
+                bytes(progress.resumed_bytes),
                 elapsed(started),
             );
             s
@@ -367,182 +325,206 @@ fn sync(out: &Output, dir: &Workdir, target: &str, started: Instant) -> Result<(
     )
 }
 
-/// Preview reads exact metadata ranges, without speculative reads of nearby
-/// payload or changes to installed/pending roots.
-struct MetadataOnly<'a>(&'a mut dyn Source);
-impl Source for MetadataOnly<'_> {
-    fn object(&mut self, id: Id) -> Result<Object> {
-        self.0.object(id)
+fn clone(
+    out: &Output,
+    cwd: &Path,
+    url: String,
+    directory: Option<PathBuf>,
+    target: &str,
+    remote: auth::RemoteOptions,
+    started: Instant,
+) -> Result<()> {
+    let path = cwd.join(directory.unwrap_or_default());
+    if let Some(Config { url: Some(old), .. }) = Config::load(&path.join(STATE_DIR))? {
+        return Err(invalid(format!(
+            "{} already follows {old}; run `mersync sync` there",
+            path.display()
+        )));
     }
-    fn latest(&mut self) -> Result<Id> {
-        self.0.latest()
-    }
-    fn data(&mut self, _id: Id, _length: u64) -> Result<Vec<u8>> {
-        Err(invalid("diff must not read file contents"))
-    }
+    // Reject a malformed URL or credential before creating anything.
+    let auth = remote.auth.resolve(cwd)?;
+    check_url_with_auth(&url, remote.allow_http, &auth.clone().unwrap_or_default())?;
+    let dir = Workdir::init(&path, Some(url), remote.allow_http, auth)?;
+    sync(out, &dir, target, started)
 }
 
-fn print_diff(
+fn init(
     out: &Output,
-    store: &mut dyn Source,
-    from: Id,
-    to: Id,
-    verbose: bool,
-    pending: Option<&mersync_sync::PendingSync>,
+    cwd: &Path,
+    directory: &Path,
+    url: Option<String>,
+    remote: auth::RemoteOptions,
 ) -> Result<()> {
-    mersync_sync::tree::validate_hardlink_groups(store, to)?;
-    let mut w = io::stdout().lock();
-    if out.json {
-        let version = mersync_sync::tree::REPORT_VERSION;
-        write!(
-            w,
-            "{{\"version\":{version},\"from\":\"{from}\",\"to\":\"{to}\","
-        )?;
-        if let Some(pending) = pending {
-            write!(w, "\"pending_sync\":")?;
-            serde_json::to_writer(&mut w, pending).or_invalid()?;
-            write!(w, ",")?;
-        }
-        write!(w, "\"changes\":[")?;
-    } else if let Some(pending) = pending.filter(|_| !out.quiet) {
-        writeln!(w, "Snapshot baseline: {from}\nComparison target: {to}")?;
-        writeln!(w, "Pending sync: {} ({})", pending.target, pending.phase)?;
-        writeln!(
-            w,
-            "Comparing snapshots; current files may reflect an incomplete sync."
-        )?;
+    let auth = remote.auth.resolve(cwd)?;
+    let dir = Workdir::init(&cwd.join(directory), url, remote.allow_http, auth)?;
+    out.emit(
+        json!({"output": dir.output, "url": dir.config.url}),
+        || match &dir.config.url {
+            Some(url) => format!(
+                "Initialized {} to follow {url}\nRun `mersync sync` there to install the latest snapshot.\n",
+                dir.output.display()
+            ),
+            None => format!(
+                "Initialized {}\nSet its store with `mersync init --url URL`.\n",
+                dir.output.display()
+            ),
+        },
+    )
+}
+
+fn export(
+    out: &Output,
+    cwd: &Path,
+    from: Id,
+    target: &str,
+    package: &Path,
+    started: Instant,
+) -> Result<()> {
+    let dir = Workdir::find(cwd)?;
+    let mut source = dir.source()?;
+    let _guard = source.cache.writer_lock()?;
+    let target = resolve_target(&mut source, target)?;
+    let result = mersync_sync::export_incremental(&mut source, from, target, &dir.state, package)?;
+    mersync_sync::gc::collect_metadata_locked(&source.cache)?;
+    let m = source.metrics();
+    out.emit(
+        json!({"result": result, "http": m, "seconds": started.elapsed().as_secs_f64()}),
+        || {
+            format!(
+                "Exported {} ({} of files) to {}\n  from      {from}\n  to        {target}\n  report    {}\n  transfer  {}\n  time      {}\n",
+                plural(result.changes, "change"),
+                bytes(result.bytes_written),
+                package.display(),
+                package.join(mersync_sync::REPORT).display(),
+                transfer(&m),
+                elapsed(started),
+            )
+        },
+    )
+}
+
+fn status(out: &Output, cwd: &Path) -> Result<()> {
+    let dir = Workdir::find(cwd)?;
+    let _guard = lock(&dir.state)?;
+    let active = mersync_sync::active_root(&dir.output)?;
+    let pending = pending_sync(&dir.state)?;
+    out.emit(
+        json!({"output": dir.output, "url": dir.config.url, "active": active, "pending": pending.is_some()}),
+        || {
+            let mut s = format!("Directory  {}\n", dir.output.display());
+            s += &format!(
+                "Store      {}\n",
+                dir.config
+                    .url
+                    .as_deref()
+                    .unwrap_or("(none; set with `mersync init --url URL`)")
+            );
+            s += &format!(
+                "Snapshot   {}\n",
+                active.map_or("(none installed yet)".into(), |id| id.to_string())
+            );
+            if let Some(pending) = &pending {
+                s += &format!(
+                    "An interrupted sync to {} is pending ({}); run `mersync sync` to finish it.\n",
+                    pending.target, pending.phase
+                );
+            }
+            s
+        },
+    )
+}
+
+fn verify(out: &Output, cwd: &Path) -> Result<()> {
+    let dir = Workdir::find(cwd)?;
+    let _guard = lock(&dir.state)?;
+    if pending_sync(&dir.state)?.is_some() {
+        return Err(invalid(
+            "unfinished sync; run `mersync sync` before verifying",
+        ));
     }
-    let mut count = 0u64;
-    let mut summary = mersync_sync::tree::ChunkDiff::default();
-    mersync_sync::tree::diff_with_source(store, from, to, |source, c| {
-        let chunks = if verbose && c.kind == Kind::File {
-            Some(mersync_sync::tree::chunk_diff(source, c.old, c.new)?)
-        } else {
-            None
-        };
-        if let Some(chunks) = &chunks {
-            for (total, value) in [
-                (&mut summary.old_total, chunks.old_total),
-                (&mut summary.total, chunks.total),
-                (&mut summary.different, chunks.different),
-                (&mut summary.reused, chunks.reused),
-                (&mut summary.old_bytes, chunks.old_bytes),
-                (&mut summary.total_bytes, chunks.total_bytes),
-                (&mut summary.different_bytes, chunks.different_bytes),
-                (&mut summary.reused_bytes, chunks.reused_bytes),
-            ] {
-                *total = total
-                    .checked_add(value)
-                    .ok_or_else(|| invalid("chunk summary overflow"))?;
-            }
+    let mut store = Store::metadata(&dir.state)?;
+    let _cache_guard = store.writer_lock()?;
+    let root = mersync_sync::active_root(&dir.output)?
+        .ok_or_else(|| invalid("no snapshot installed yet"))?;
+    mersync_sync::verify_tree(&mut store, root, &dir.output)?;
+    out.emit(json!({"root": root, "clean": true}), || {
+        format!("{} matches snapshot {root}\n", dir.output.display())
+    })
+}
+
+/// Compare two snapshots of a local store, or the installed snapshot with `target` on
+/// the configured server.
+fn diff(
+    out: &Output,
+    cwd: &Path,
+    local: Option<(PathBuf, Id, Id)>,
+    target: Option<&str>,
+    verbose: bool,
+) -> Result<()> {
+    if let Some((store, from, to)) = local {
+        let mut store = Store::open(cwd.join(store))?;
+        let _guard = store.writer_lock()?;
+        return diff::print_diff(out, &mut store, from, to, verbose, None);
+    }
+    let dir = Workdir::find(cwd)?;
+    let _guard = lock(&dir.state)?;
+    let pending = pending_sync(&dir.state)?;
+    let from = mersync_sync::active_root(&dir.output)?
+        .or_else(|| pending.as_ref().and_then(|p| p.previous))
+        .ok_or_else(|| invalid("no snapshot installed yet; run `mersync sync` first"))?;
+    let mut source = dir.source()?;
+    let _cache_guard = source.cache.writer_lock()?;
+    let to = resolve_target(&mut source, target.unwrap_or("latest"))?;
+    let mut source = diff::MetadataOnly(&mut source);
+    diff::print_diff(out, &mut source, from, to, verbose, pending.as_ref())
+}
+
+/// Show `path` of `snapshot` from a local store, or else from the configured store,
+/// defaulting to the installed snapshot.
+fn show_tree(
+    out: &Output,
+    cwd: &Path,
+    store: Option<PathBuf>,
+    snapshot: Option<&str>,
+    path: &Path,
+    opt: &tree::TreeOptions,
+) -> Result<()> {
+    let root = match store {
+        Some(store) => {
+            let mut store = Store::open(cwd.join(store))?;
+            let _guard = store.writer_lock()?;
+            let id = resolve_target(&mut store, snapshot.unwrap_or("latest"))?;
+            tree::tree_of(&mut store, id, path, opt)?
         }
-        // Quiet still walks both trees so problems surface as errors.
-        if out.json {
-            if count > 0 {
-                write!(w, ",")?;
-            }
-            if let Some(chunks) = &chunks {
-                let mut value = serde_json::to_value(&c).or_invalid()?;
-                value["chunks"] = serde_json::to_value(chunks).or_invalid()?;
-                serde_json::to_writer(&mut w, &value).or_invalid()?;
-            } else {
-                serde_json::to_writer(&mut w, &c).or_invalid()?;
-            }
-        } else if !out.quiet {
-            let mark = match c.operation {
-                Operation::Add => '+',
-                Operation::Update => '~',
-                Operation::Delete => '-',
+        None => {
+            let dir = Workdir::find(cwd)?;
+            let path = tree::path_in_tree(&dir.output, cwd, path)?;
+            let mut source = dir.source()?;
+            let _guard = source.cache.writer_lock()?;
+            let id = match snapshot {
+                Some(target) => resolve_target(&mut source, target)?,
+                None => match mersync_sync::active_root(&dir.output)? {
+                    Some(id) => id,
+                    None => source.latest()?,
+                },
             };
-            let slash = if c.kind == Kind::Directory { "/" } else { "" };
-            let path = if c.path.is_empty() { "." } else { &c.path };
-            write!(w, "{mark} {path}{slash}")?;
-            if let Some(chunks) = chunks {
-                if c.operation == Operation::Delete {
-                    write!(
-                        w,
-                        "  [chunks: {} removed; total {} -> 0]",
-                        chunks.old_total, chunks.old_total
-                    )?;
-                } else {
-                    write!(
-                        w,
-                        "  [chunks: {}/{} different, {} reused",
-                        chunks.different, chunks.total, chunks.reused
-                    )?;
-                    if chunks.total > 0 {
-                        write!(
-                            w,
-                            " ({:.1}%)",
-                            100.0 * chunks.reused as f64 / chunks.total as f64
-                        )?;
-                    }
-                    write!(w, "; total {} -> {}]", chunks.old_total, chunks.total)?;
-                }
-                write!(
-                    w,
-                    "  [data: {} different, {} reused; total {} -> {}]",
-                    bytes(chunks.different_bytes),
-                    bytes(chunks.reused_bytes),
-                    bytes(chunks.old_bytes),
-                    bytes(chunks.total_bytes)
-                )?;
-            }
-            writeln!(w)?;
+            tree::tree_of(&mut source, id, &path, opt)?
         }
-        count += 1;
-        Ok(())
-    })?;
-    if out.json {
-        write!(w, "]")?;
-        if verbose {
-            write!(w, ",\"chunk_summary\":")?;
-            serde_json::to_writer(&mut w, &summary).or_invalid()?;
-        }
-        writeln!(w, "}}")?;
-    } else if !out.quiet {
-        writeln!(w, "{}", plural(count, "change"))?;
-        if verbose {
-            write!(
-                w,
-                "Chunks (changed files): {}/{} different, {} reused",
-                summary.different, summary.total, summary.reused
-            )?;
-            if summary.total > 0 {
-                write!(
-                    w,
-                    " ({:.1}%)",
-                    100.0 * summary.reused as f64 / summary.total as f64
-                )?;
-            }
-            writeln!(w, "; total {} -> {}", summary.old_total, summary.total)?;
-            write!(
-                w,
-                "Data (changed files): {} different, {} reused",
-                bytes(summary.different_bytes),
-                bytes(summary.reused_bytes)
-            )?;
-            if summary.total_bytes > 0 {
-                write!(
-                    w,
-                    " ({:.1}%)",
-                    100.0 * summary.reused_bytes as f64 / summary.total_bytes as f64
-                )?;
-            }
-            writeln!(
-                w,
-                "; total {} -> {}",
-                bytes(summary.old_bytes),
-                bytes(summary.total_bytes)
-            )?;
-            writeln!(
-                w,
-                "Estimated content download: {} (excludes metadata and protocol overhead)",
-                bytes(summary.different_bytes)
-            )?;
-        }
-    }
-    Ok(())
+    };
+    out.emit(tree::tree_json(&root), || {
+        let mut s = String::new();
+        tree::render_tree(&root, "", true, true, opt, &mut s);
+        s
+    })
+}
+
+fn inspect(out: &Output, store: &Path, hash: Id) -> Result<()> {
+    let store = Store::open(store)?;
+    let _guard = store.writer_lock()?;
+    let object = store.object(hash)?;
+    out.emit(serde_json::to_value(&object).or_invalid()?, || {
+        describe(&object)
+    })
 }
 
 /// Text rendering of a metadata object for `inspect`.
@@ -627,314 +609,6 @@ fn describe(object: &Object) -> String {
     s
 }
 
-/// One node of the Merkle tree as printed by `tree`.
-struct Node {
-    /// Entry name within its directory (absent for pages and chunk nodes).
-    name: Option<String>,
-    kind: &'static str,
-    id: Id,
-    detail: String,
-    children: Vec<Node>,
-}
-struct TreeOptions {
-    /// List files, not only directories.
-    files: bool,
-    /// Show directory pages as nodes (the raw Merkle structure).
-    pages: bool,
-    /// Show chunk lists and chunks below files.
-    chunks: bool,
-    full_hashes: bool,
-    depth: Option<usize>,
-}
-impl TreeOptions {
-    fn hash(&self, id: &Id) -> String {
-        let h = id.to_string();
-        if self.full_hashes {
-            h
-        } else {
-            h[..12].to_owned()
-        }
-    }
-}
-fn leaf(name: Option<String>, kind: &'static str, id: Id, detail: String) -> Node {
-    Node {
-        name,
-        kind,
-        id,
-        detail,
-        children: vec![],
-    }
-}
-fn snapshot_node(source: &mut dyn Source, id: Id, below: Node) -> Result<Node> {
-    let Object::Snapshot {
-        params, hardlinks, ..
-    } = source.object(id)?
-    else {
-        return Err(invalid("expected Snapshot"));
-    };
-    let mut node = leaf(
-        None,
-        "snapshot",
-        id,
-        format!(
-            "chunks {}-{}, mask {} bits{}",
-            bytes(params.min),
-            bytes(params.max),
-            params.mask_bits,
-            if hardlinks { ", hardlinks" } else { "" }
-        ),
-    );
-    node.children.push(below);
-    Ok(node)
-}
-/// A directory: its subdirectories (and files if requested), or with `pages` its raw
-/// page objects. `level` counts directory levels below the shown root.
-fn dir_node(
-    source: &mut dyn Source,
-    id: Id,
-    name: Option<String>,
-    level: usize,
-    opt: &TreeOptions,
-) -> Result<Node> {
-    let expand = opt.depth.is_none_or(|d| level < d);
-    if opt.pages {
-        let Object::Directory { entries, pages, .. } = source.object(id)? else {
-            return Err(invalid("expected Directory"));
-        };
-        let kind = if name.is_some() { "dir" } else { "page" };
-        let detail = if pages.is_empty() {
-            plural(entries.len() as u64, "entry")
-        } else {
-            plural(pages.len() as u64, "page")
-        };
-        let mut node = leaf(name, kind, id, detail);
-        if expand {
-            for page in pages {
-                node.children
-                    .push(dir_node(source, page, None, level, opt)?);
-            }
-            for e in entries {
-                node.children.push(entry_node(source, e, level, opt)?);
-            }
-        }
-        return Ok(node);
-    }
-    // Prefetching would fetch file objects that a directories-only view never shows.
-    let mut dir = mersync_sync::tree::Directory::open(source, id, opt.files)?;
-    let (mut files, mut dirs, mut children) = (0u64, 0u64, vec![]);
-    let mut parents = std::collections::BTreeSet::new();
-    while let Some(e) = dir.next(source)? {
-        match e.kind {
-            Kind::Directory => dirs += 1,
-            Kind::File => files += 1,
-        }
-        if let Some((parent, _)) = e.name.rsplit_once('/') {
-            parents.insert(parent.to_owned());
-        }
-        if expand && (e.kind == Kind::Directory || opt.files) {
-            children.push(entry_node(source, e, level, opt)?);
-        }
-    }
-    // A directory published at the depth limit lists its whole subtree; its
-    // subdirectories' contents appear in that listing rather than below them.
-    for child in &mut children {
-        if child.name.as_ref().is_some_and(|n| parents.contains(n)) {
-            child.detail = "contents listed in its parent".into();
-        }
-    }
-    let mut detail = format!("{}, {}", plural(dirs, "directory"), plural(files, "file"));
-    if !parents.is_empty() {
-        detail += " in its whole subtree";
-    }
-    let mut node = leaf(name, "dir", id, detail);
-    node.children = children;
-    Ok(node)
-}
-fn entry_node(
-    source: &mut dyn Source,
-    e: mersync_core::Entry,
-    level: usize,
-    opt: &TreeOptions,
-) -> Result<Node> {
-    let mut node = match e.kind {
-        Kind::Directory => dir_node(source, e.id, Some(e.name), level + 1, opt)?,
-        Kind::File => file_node(source, e.id, Some(e.name), opt.chunks, opt)?,
-    };
-    if let Some(anchor) = e.hardlink {
-        node.detail += &format!(", linked to {anchor}");
-    }
-    Ok(node)
-}
-fn file_node(
-    source: &mut dyn Source,
-    id: Id,
-    name: Option<String>,
-    chunks: bool,
-    opt: &TreeOptions,
-) -> Result<Node> {
-    let Object::File {
-        size, digest, tree, ..
-    } = source.object(id)?
-    else {
-        return Err(invalid("expected File"));
-    };
-    let mut node = leaf(name, "file", id, bytes(size));
-    if chunks {
-        node.detail += &format!(", digest {}", opt.hash(&digest));
-        if let Some(tree) = tree {
-            node.children.push(chunk_node(source, tree, &mut 0)?);
-        }
-    }
-    Ok(node)
-}
-/// A chunk list node; `offset` tracks each chunk's byte position in the file.
-fn chunk_node(source: &mut dyn Source, id: Id, offset: &mut u64) -> Result<Node> {
-    let Object::ChunkListNode { leaves, branches } = source.object(id)? else {
-        return Err(invalid("expected chunk list"));
-    };
-    let mut node = leaf(
-        None,
-        "chunks",
-        id,
-        plural((leaves.len() + branches.len()) as u64, "entry"),
-    );
-    for b in branches {
-        node.children.push(chunk_node(source, b.id, offset)?);
-    }
-    for c in leaves {
-        let detail = format!("{} at {offset}", bytes(c.length));
-        *offset += c.length;
-        node.children.push(leaf(None, "chunk", c.id, detail));
-    }
-    Ok(node)
-}
-/// `path` given on the command line, as a path relative to the tree root: relative
-/// paths start at the current directory's position inside the tree.
-fn path_in_tree(output: &Path, cwd: &Path, path: &Path) -> Result<PathBuf> {
-    let outside = || {
-        invalid(format!(
-            "{} is outside {}",
-            path.display(),
-            output.display()
-        ))
-    };
-    let start = if path.is_absolute() {
-        PathBuf::new()
-    } else {
-        cwd.canonicalize()?
-            .strip_prefix(output)
-            .map_err(|_| outside())?
-            .to_owned()
-    };
-    let path = if path.is_absolute() {
-        path.strip_prefix(output).map_err(|_| outside())?
-    } else {
-        path
-    };
-    let mut parts: Vec<std::ffi::OsString> = start.iter().map(Into::into).collect();
-    for component in path.components() {
-        match component {
-            std::path::Component::Normal(part) => parts.push(part.into()),
-            std::path::Component::ParentDir => {
-                parts.pop().ok_or_else(outside)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(parts.iter().collect())
-}
-/// Show `path` (relative to the snapshot root) of snapshot `id`.
-fn tree_of(source: &mut dyn Source, id: Id, path: &Path, opt: &TreeOptions) -> Result<Node> {
-    let (root, _) = mersync_sync::tree::snapshot(source, id)?;
-    let parts: Vec<&str> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(p) => p.to_str(),
-            _ => None,
-        })
-        .collect();
-    if parts.is_empty() {
-        let node = dir_node(source, root, Some("/".into()), 0, opt)?;
-        return snapshot_node(source, id, node);
-    }
-    let missing = || invalid(format!("{} is not in snapshot {id}", path.display()));
-    let (mut dir, mut rest) = (root, parts.join("/"));
-    loop {
-        // An entry may name the whole remaining path (inside a listing published at the
-        // depth limit) or a directory to descend into.
-        let mut listing = mersync_sync::tree::Directory::open(source, dir, false)?;
-        let mut next = None;
-        while let Some(e) = listing.next(source)? {
-            if e.name == rest {
-                return match e.kind {
-                    Kind::File => {
-                        file_node(source, e.id, Some(path.display().to_string()), true, opt)
-                    }
-                    Kind::Directory => {
-                        dir_node(source, e.id, Some(path.display().to_string()), 0, opt)
-                    }
-                };
-            }
-            if e.kind == Kind::Directory && rest.starts_with(&format!("{}/", e.name)) {
-                next = Some(e);
-            }
-        }
-        let e = next.ok_or_else(missing)?;
-        rest = rest[e.name.len() + 1..].to_owned();
-        dir = e.id;
-    }
-}
-fn render_tree(
-    node: &Node,
-    prefix: &str,
-    last: bool,
-    top: bool,
-    opt: &TreeOptions,
-    out: &mut String,
-) {
-    let branch = if top {
-        ""
-    } else if last {
-        "└── "
-    } else {
-        "├── "
-    };
-    let name = node
-        .name
-        .as_deref()
-        .map_or(String::new(), |n| format!("{n}  "));
-    out.push_str(&format!(
-        "{prefix}{branch}{name}{} {}  {}\n",
-        node.kind,
-        opt.hash(&node.id),
-        node.detail
-    ));
-    let prefix = if top {
-        prefix.to_owned()
-    } else {
-        format!("{prefix}{}", if last { "    " } else { "│   " })
-    };
-    for (i, child) in node.children.iter().enumerate() {
-        render_tree(
-            child,
-            &prefix,
-            i + 1 == node.children.len(),
-            false,
-            opt,
-            out,
-        );
-    }
-}
-fn tree_json(node: &Node) -> serde_json::Value {
-    json!({
-        "name": node.name,
-        "kind": node.kind,
-        "id": node.id,
-        "detail": node.detail,
-        "children": node.children.iter().map(tree_json).collect::<Vec<_>>(),
-    })
-}
-
 fn run(cli: Cli) -> Result<()> {
     let started = Instant::now();
     let out = Output {
@@ -946,136 +620,27 @@ fn run(cli: Cli) -> Result<()> {
         Some(dir) => dir,
         None => std::env::current_dir()?,
     };
-    let here = |path: PathBuf| {
-        if path.is_absolute() {
-            path
-        } else {
-            cwd.join(path)
-        }
-    };
     match cli.command {
         Command::Store { command } => store::run(command, &out, &cwd),
         Command::Clone {
             url,
             directory,
             target,
-            allow_http,
-            auth,
-        } => {
-            let path = here(directory.unwrap_or_default());
-            if let Some(Config { url: Some(old), .. }) = Config::load(&path.join(STATE_DIR))? {
-                return Err(invalid(format!(
-                    "{} already follows {old}; run `mersync sync` there",
-                    path.display()
-                )));
-            }
-            // Reject a malformed URL before creating anything.
-            check_url(&url, allow_http)?;
-            let dir = Workdir::init(&path, Some(url), allow_http, auth.resolve(&cwd)?)?;
-            sync(&out, &dir, &target, started)
-        }
+            remote,
+        } => clone(&out, &cwd, url, directory, &target, remote, started),
         Command::Init {
             directory,
             url,
-            allow_http,
-            auth,
-        } => {
-            let dir = Workdir::init(&here(directory), url, allow_http, auth.resolve(&cwd)?)?;
-            out.emit(
-                json!({"output": dir.output, "url": dir.config.url}),
-                || match &dir.config.url {
-                    Some(url) => format!(
-                        "Initialized {} to follow {url}\nRun `mersync sync` there to install the latest snapshot.\n",
-                        dir.output.display()
-                    ),
-                    None => format!(
-                        "Initialized {}\nSet its store with `mersync init --url URL`.\n",
-                        dir.output.display()
-                    ),
-                },
-            )
-        }
+            remote,
+        } => init(&out, &cwd, &directory, url, remote),
         Command::Sync { target } => sync(&out, &Workdir::find(&cwd)?, &target, started),
         Command::Export {
             from,
             target,
             package,
-        } => {
-            let dir = Workdir::find(&cwd)?;
-            let package = here(package);
-            let changes = package.join("changes.json");
-            let mut source = dir.source()?;
-            let _guard = source.cache.writer_lock()?;
-            let target = resolve_target(&mut source, &target)?;
-            let result = mersync_sync::export_incremental(
-                &mut source,
-                from,
-                target,
-                &dir.state,
-                &package,
-                &changes,
-            )?;
-            mersync_sync::gc::collect_metadata_locked(&source.cache)?;
-            let m = &source.metrics;
-            out.emit(
-                json!({"result": result, "http": m, "seconds": started.elapsed().as_secs_f64()}),
-                || {
-                    format!(
-                        "Exported {} ({} of files) to {}\n  from      {from}\n  to        {target}\n  report    {}\n  transfer  {}\n  time      {}\n",
-                        plural(result.changes, "change"),
-                        bytes(result.bytes_written),
-                        package.display(),
-                        changes.display(),
-                        transfer(m),
-                        elapsed(started),
-                    )
-                },
-            )
-        }
-        Command::Status => {
-            let dir = Workdir::find(&cwd)?;
-            let _guard = lock(&dir.state)?;
-            let active = mersync_sync::active_root(&dir.output)?;
-            let pending = dir.state.join("journal.json").exists();
-            out.emit(
-                json!({"output": dir.output, "url": dir.config.url, "active": active, "pending": pending}),
-                || {
-                    let mut s = format!("Directory  {}\n", dir.output.display());
-                    s += &format!(
-                        "Store      {}\n",
-                        dir.config
-                            .url
-                            .as_deref()
-                            .unwrap_or("(none; set with `mersync init --url URL`)")
-                    );
-                    s += &format!(
-                        "Snapshot   {}\n",
-                        active.map_or("(none installed yet)".into(), |id| id.to_string())
-                    );
-                    if pending {
-                        s += "An interrupted sync is pending; run `mersync sync` to finish it.\n";
-                    }
-                    s
-                },
-            )
-        }
-        Command::Verify => {
-            let dir = Workdir::find(&cwd)?;
-            let _guard = lock(&dir.state)?;
-            if dir.state.join("journal.json").exists() {
-                return Err(invalid(
-                    "unfinished sync; run `mersync sync` before verifying",
-                ));
-            }
-            let mut store = Store::metadata(&dir.state)?;
-            let _cache_guard = store.writer_lock()?;
-            let root = mersync_sync::active_root(&dir.output)?
-                .ok_or_else(|| invalid("no snapshot installed yet"))?;
-            mersync_sync::verify_tree(&mut store, root, &dir.output)?;
-            out.emit(json!({"root": root, "clean": true}), || {
-                format!("{} matches snapshot {root}\n", dir.output.display())
-            })
-        }
+        } => export(&out, &cwd, from, &target, &cwd.join(package), started),
+        Command::Status => status(&out, &cwd),
+        Command::Verify => verify(&out, &cwd),
         Command::Diff {
             store,
             from,
@@ -1083,33 +648,16 @@ fn run(cli: Cli) -> Result<()> {
             target,
             verbose,
         } => {
-            if let (Some(store), Some(from), Some(to)) = (store, from, to) {
-                let mut store = Store::open(here(store))?;
-                let _guard = store.writer_lock()?;
-                print_diff(&out, &mut store, from, to, verbose, None)
-            } else {
-                let dir = Workdir::find(&cwd)?;
-                let _guard = lock(&dir.state)?;
-                let pending = mersync_sync::pending_sync(&dir.state)?;
-                let from = mersync_sync::active_root(&dir.output)?
-                    .or_else(|| pending.as_ref().and_then(|p| p.previous))
-                    .ok_or_else(|| {
-                        invalid("no snapshot installed yet; run `mersync sync` first")
-                    })?;
-                let mut source = dir.source()?;
-                let _cache_guard = source.cache.writer_lock()?;
-                let to = resolve_target(&mut source, target.as_deref().unwrap_or("latest"))?;
-                print_diff(
-                    &out,
-                    &mut MetadataOnly(&mut source),
-                    from,
-                    to,
-                    verbose,
-                    pending.as_ref(),
-                )
-            }
+            let local = store.zip(from).zip(to).map(|((s, f), t)| (s, f, t));
+            diff(&out, &cwd, local, target.as_deref(), verbose)
         }
-        Command::Gc { store, apply } => store::gc(&Store::open(here(store))?, apply, &out),
+        Command::Gc { store, apply } => {
+            let command = store::Command::Gc {
+                store: Some(store),
+                apply,
+            };
+            store::run(command, &out, &cwd)
+        }
         Command::Tree {
             path,
             snapshot,
@@ -1120,7 +668,7 @@ fn run(cli: Cli) -> Result<()> {
             full_hashes,
             depth,
         } => {
-            let opt = TreeOptions {
+            let opt = tree::TreeOptions {
                 files: files || all || chunks,
                 pages: all,
                 chunks,
@@ -1128,54 +676,17 @@ fn run(cli: Cli) -> Result<()> {
                 depth,
             };
             let path = path.unwrap_or_default();
-            let root = match store {
-                Some(store) => {
-                    let mut store = Store::open(here(store))?;
-                    let _guard = store.writer_lock()?;
-                    let id = match snapshot {
-                        Some(id) => id,
-                        None => store.latest()?,
-                    };
-                    tree_of(&mut store, id, &path, &opt)?
-                }
-                None => {
-                    let dir = Workdir::find(&cwd)?;
-                    let path = path_in_tree(&dir.output, &cwd, &path)?;
-                    let mut source = dir.source()?;
-                    let _guard = source.cache.writer_lock()?;
-                    let id = match snapshot.or(mersync_sync::active_root(&dir.output)?) {
-                        Some(id) => id,
-                        None => source.latest()?,
-                    };
-                    tree_of(&mut source, id, &path, &opt)?
-                }
-            };
-            out.emit(tree_json(&root), || {
-                let mut s = String::new();
-                render_tree(&root, "", true, true, &opt, &mut s);
-                s
-            })
+            show_tree(&out, &cwd, store, snapshot.as_deref(), &path, &opt)
         }
-        Command::Inspect { store, hash } => {
-            let store = Store::open(here(store))?;
-            let _guard = store.writer_lock()?;
-            let object = store.object(hash)?;
-            out.emit(serde_json::to_value(&object).or_invalid()?, || {
-                describe(&object)
-            })
-        }
+        Command::Inspect { store, hash } => inspect(&out, &cwd.join(store), hash),
     }
 }
-/// Traces go to stderr. `--debug` applies to mersync's own crates only, keeping HTTP
-/// library internals out; without it, warnings are shown unless `--quiet` is given
-/// (`RUST_LOG` can still select anything).
+/// Traces go to stderr. `--debug` applies to mersync's own crates only (every target
+/// starting with `mersync`), keeping HTTP library internals out; without it, warnings
+/// are shown unless `--quiet` is given (`RUST_LOG` can still select anything).
 fn init_tracing(debug: Option<LevelFilter>, quiet: bool) {
     let filter = match debug {
-        Some(level) => EnvFilter::new(
-            ["core", "chunker", "store", "publisher", "transport", "sync"]
-                .iter()
-                .fold("warn".to_owned(), |f, c| format!("{f},mersync_{c}={level}")),
-        ),
+        Some(level) => EnvFilter::new(format!("warn,mersync={level}")),
         None => EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| EnvFilter::new(if quiet { "error" } else { "warn" })),
     };

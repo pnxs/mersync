@@ -1,6 +1,6 @@
-use crate::{Store, atomic_write, bounded_read, remove_if_present, sync_dir};
+use crate::{Store, atomic_write, bounded_read, is_tmp, remove_durable};
 use mersync_core::{Id, Object, OrInvalid, Result, invalid};
-use std::{fs, time::SystemTime};
+use std::{fs, path::PathBuf, time::SystemTime};
 
 /// Public named snapshot reference. Creation time belongs to the name, not the snapshot.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -25,8 +25,7 @@ impl RefCatalog {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let catalog: Self = serde_json::from_slice(bytes).or_invalid()?;
         for reference in &catalog.refs {
-            validate_ref_name(&reference.name)?;
-            humantime::parse_rfc3339(&reference.created_at).or_invalid()?;
+            reference.validate()?;
         }
         Ok(catalog)
     }
@@ -53,25 +52,30 @@ pub fn validate_ref_name(name: &str) -> Result<()> {
 impl NamedRef {
     /// Validate a bounded public reference fetched locally or over HTTP.
     pub fn decode(name: &str, bytes: &[u8]) -> Result<Self> {
-        validate_ref_name(name)?;
         let value: Self = serde_json::from_slice(bytes).or_invalid()?;
         if value.name != name {
             return Err(invalid("ref name mismatch"));
         }
-        humantime::parse_rfc3339(&value.created_at).or_invalid()?;
+        value.validate()?;
         Ok(value)
+    }
+    fn validate(&self) -> Result<()> {
+        validate_ref_name(&self.name)?;
+        humantime::parse_rfc3339(&self.created_at).or_invalid()?;
+        Ok(())
     }
 }
 
 impl Store {
+    /// The file of a named ref; the name must be validated.
+    fn name_path(&self, name: &str) -> PathBuf {
+        self.root.join("v1/refs/names").join(name)
+    }
+
     /// Refresh the public catalog while holding the writer lock.
     pub fn write_ref_catalog(&self) -> Result<()> {
         let catalog = RefCatalog {
-            latest: if self.has_latest() {
-                Some(self.latest()?)
-            } else {
-                None
-            },
+            latest: self.latest_opt()?,
             retained: self.retained()?,
             refs: self.named_refs()?,
         };
@@ -83,10 +87,7 @@ impl Store {
 
     pub fn named_ref(&self, name: &str) -> Result<NamedRef> {
         validate_ref_name(name)?;
-        NamedRef::decode(
-            name,
-            &bounded_read(&self.root.join("v1/refs/names").join(name), 4096)?,
-        )
+        NamedRef::decode(name, &bounded_read(&self.name_path(name), 4096)?)
     }
 
     /// List named references in name order. Caller holds the writer lock.
@@ -99,14 +100,15 @@ impl Store {
         };
         let mut refs = vec![];
         for entry in entries {
-            let name = entry?
+            let entry = entry?;
+            // Atomic writes can leave temporary files after a crash.
+            if is_tmp(&entry) {
+                continue;
+            }
+            let name = entry
                 .file_name()
                 .into_string()
                 .map_err(|_| invalid("invalid ref name"))?;
-            // Atomic writes can leave temporary files after a crash.
-            if name.starts_with(".tmp-") {
-                continue;
-            }
             refs.push(self.named_ref(&name)?);
         }
         refs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -126,7 +128,7 @@ impl Store {
             created_at: humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
         };
         atomic_write(
-            &self.root.join("v1/refs/names").join(name),
+            &self.name_path(name),
             &serde_json::to_vec(&value).or_invalid()?,
         )?;
         self.write_ref_catalog()?;
@@ -139,7 +141,7 @@ impl Store {
             return Err(invalid("named refs require a published store"));
         }
         validate_ref_name(name)?;
-        match fs::symlink_metadata(self.root.join("v1/refs/names").join(name)) {
+        match fs::symlink_metadata(self.name_path(name)) {
             Ok(_) => Err(invalid(format!("ref already exists: {name}"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
@@ -149,10 +151,10 @@ impl Store {
     /// Remove only the named pin; hash retention and latest remain independent.
     /// Caller holds the writer lock.
     pub fn delete_ref(&self, name: &str) -> Result<()> {
-        self.named_ref(name)?;
-        let path = self.root.join("v1/refs/names").join(name);
-        remove_if_present(&path)?;
-        sync_dir(path.parent().unwrap())?;
+        validate_ref_name(name)?;
+        if !remove_durable(&self.name_path(name))? {
+            return Err(invalid(format!("no such ref: {name}")));
+        }
         self.write_ref_catalog()
     }
 }

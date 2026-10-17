@@ -10,12 +10,11 @@ impl Store {
     pub fn metadata(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         ensure_dir(&root)?;
-        let s = Self {
+        let mut s = Self {
             root,
             db: None,
             packs: None,
             writer: None,
-            verify: Verify::Full,
             config: StoreConfig::default(),
         };
         let _guard = s.writer_lock()?;
@@ -43,14 +42,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS pack_objects_range ON pack_objects(pack, offset);
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID;
             PRAGMA user_version=1;") .map_err(sql)?;
-        let s = Self {
-            root: s.root,
-            db: Some(Arc::new(Mutex::new(conn))),
-            packs: None,
-            writer: None,
-            verify: Verify::Full,
-            config: StoreConfig::default(),
-        };
+        s.db = Some(Arc::new(Mutex::new(conn)));
         sync_dir(&s.root)?;
         Ok(s)
     }
@@ -143,12 +135,7 @@ impl Store {
     }
     /// Indexes of a v1 source whose locations are cached.
     pub fn known_indexes(&self) -> Result<BTreeSet<Id>> {
-        let c = self.connection()?;
-        let mut stmt = c.prepare("SELECT id FROM pack_indexes").map_err(sql)?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, Vec<u8>>(0))
-            .map_err(sql)?;
-        rows.map(|r| blob_id(r.map_err(sql)?)).collect()
+        query_ids(&*self.connection()?, "SELECT id FROM pack_indexes", [])
     }
     /// Switch lookup generations atomically, dropping obsolete cached locations.
     /// Immutable metadata objects remain useful across generations.
@@ -166,15 +153,15 @@ impl Store {
         .map_err(sql)?;
         tx.commit().map_err(sql)
     }
-    /// Cache a validated index of a v1 source.
-    pub fn add_index(&self, name: Id, index: &PackIndex) -> Result<()> {
+    /// Cache the validated locations of index (or lookup page) `name` of a v1 source.
+    pub fn add_index(&self, name: Id, entries: &[(Id, Location)]) -> Result<()> {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql)?;
         {
             let mut stmt = tx
                 .prepare("INSERT OR REPLACE INTO pack_objects VALUES (?1,?2,?3,?4,?5)")
                 .map_err(sql)?;
-            for (id, loc) in &index.entries {
+            for (id, loc) in entries {
                 stmt.execute(params![
                     &id.0[..],
                     &name.0[..],
@@ -194,33 +181,25 @@ impl Store {
     }
     /// Atomically remove a cached remote index and all locations recorded by it.
     pub fn forget_index(&self, name: Id) -> Result<()> {
-        let mut c = self.connection()?;
-        let tx = c.transaction().map_err(sql)?;
-        tx.execute(
-            "DELETE FROM pack_objects WHERE idx=?1",
-            params![&name.0[..]],
-        )
-        .map_err(sql)?;
-        tx.execute("DELETE FROM pack_indexes WHERE id=?1", params![&name.0[..]])
-            .map_err(sql)?;
-        tx.commit().map_err(sql)
+        self.forget_indexes("SELECT ?1", name)
     }
     /// Forget every index naming `pack`, e.g. after the server removed it.
     pub fn forget_pack(&self, pack: Id) -> Result<()> {
-        let names: Vec<Vec<u8>> = {
-            let c = self.connection()?;
-            let mut stmt = c
-                .prepare("SELECT DISTINCT idx FROM pack_objects WHERE pack=?1")
-                .map_err(sql)?;
-            stmt.query_map([&pack.0[..]], |r| r.get(0))
-                .map_err(sql)?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(sql)?
-        };
-        for name in names {
-            self.forget_index(blob_id(name)?)?;
+        self.forget_indexes("SELECT idx FROM pack_objects WHERE pack=?1", pack)
+    }
+    /// Atomically remove the indexes selected by the `names` query and their locations.
+    fn forget_indexes(&self, names: &str, arg: Id) -> Result<()> {
+        let mut c = self.connection()?;
+        let tx = c.transaction().map_err(sql)?;
+        // Index rows first: the selection may read the locations deleted next.
+        for table in ["pack_indexes WHERE id", "pack_objects WHERE idx"] {
+            tx.execute(
+                &format!("DELETE FROM {table} IN ({names})"),
+                params![&arg.0[..]],
+            )
+            .map_err(sql)?;
         }
-        Ok(())
+        tx.commit().map_err(sql)
     }
     /// Return one cached remote pack location for `id`, or `None` if none is known.
     pub fn pack_location(&self, id: Id) -> Result<Option<Location>> {
@@ -228,23 +207,11 @@ impl Store {
             .query_row(
                 "SELECT pack, offset, length FROM pack_objects WHERE id=?1 LIMIT 1",
                 params![&id.0[..]],
-                |r| {
-                    Ok((
-                        r.get::<_, Vec<u8>>(0)?,
-                        r.get::<_, u64>(1)?,
-                        r.get::<_, u32>(2)?,
-                    ))
-                },
+                |r| location_row(r, 0),
             )
             .optional()
             .map_err(sql)?
-            .map(|(pack, offset, length)| {
-                Ok(Location {
-                    pack: blob_id(pack)?,
-                    offset,
-                    length,
-                })
-            })
+            .map(to_location)
             .transpose()
     }
     /// Cached objects lying entirely inside `[start, end)` of `pack`.
@@ -318,14 +285,11 @@ impl Store {
     }
     /// List snapshot IDs recorded under the given metadata-cache reference kind.
     pub fn metadata_refs(&self, kind: &str) -> Result<Vec<Id>> {
-        let c = self.connection()?;
-        let mut stmt = c
-            .prepare("SELECT id FROM refs WHERE kind=?1")
-            .map_err(sql)?;
-        let rows = stmt
-            .query_map([kind], |r| r.get::<_, Vec<u8>>(0))
-            .map_err(sql)?;
-        rows.map(|r| blob_id(r.map_err(sql)?)).collect()
+        query_ids(
+            &*self.connection()?,
+            "SELECT id FROM refs WHERE kind=?1",
+            [kind],
+        )
     }
     /// List cached metadata object IDs and their encoded byte lengths.
     pub fn metadata_objects(&self) -> Result<Vec<(Id, u64)>> {
@@ -348,21 +312,13 @@ impl Store {
         let mut c = self.connection()?;
         let tx = c.transaction().map_err(sql)?;
         {
-            let mut stmt = tx.prepare("SELECT id FROM objects").map_err(sql)?;
-            let ids = stmt
-                .query_map([], |r| r.get::<_, Vec<u8>>(0))
-                .map_err(sql)?
-                .map(|r| blob_id(r.map_err(sql)?))
-                .collect::<Result<Vec<_>>>()?;
-            for id in ids {
-                if !live.contains(&id) {
-                    tx.execute("DELETE FROM objects WHERE id=?1", params![&id.0[..]])
-                        .map_err(sql)?;
-                }
+            let ids: Vec<Id> = query_ids(&tx, "SELECT id FROM objects", [])?;
+            let mut delete = tx.prepare("DELETE FROM objects WHERE id=?1").map_err(sql)?;
+            for id in ids.iter().filter(|id| !live.contains(id)) {
+                delete.execute(params![&id.0[..]]).map_err(sql)?;
             }
         }
-        tx.commit().map_err(sql)?;
-        Ok(())
+        tx.commit().map_err(sql)
     }
 }
 

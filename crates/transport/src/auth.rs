@@ -72,16 +72,17 @@ impl AuthConfig {
 
     /// Save absolute file paths so sync works from any child directory.
     pub fn resolve_paths(&mut self, cwd: &Path) -> Result<()> {
-        for path in [
+        for value in [
             &mut self.password_file,
             &mut self.bearer_token_file,
             &mut self.client_cert,
             &mut self.client_key,
             &mut self.ca_cert,
-        ] {
-            if let Some(value) = path {
-                *value = cwd.join(&*value).canonicalize()?;
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *value = cwd.join(&*value).canonicalize()?;
         }
         self.validate()
     }
@@ -97,7 +98,6 @@ impl AuthConfig {
         &self,
         mut builder: ClientBuilder,
     ) -> Result<(ClientBuilder, Option<Credentials>)> {
-        self.validate()?;
         if let Some(path) = &self.ca_cert {
             let bytes = bounded_read(path, 1024 * 1024)?;
             let certs = reqwest::Certificate::from_pem_bundle(&bytes)

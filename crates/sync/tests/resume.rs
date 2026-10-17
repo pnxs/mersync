@@ -1,8 +1,11 @@
 use mersync_core::{Id, Object, Result};
 use mersync_store::Store;
 use mersync_sync::{active_root, sync_snapshot, verify_tree};
-use mersync_transport::{ProgressEvent, Source, TransferMode};
+use mersync_testkit::{crash_worker_root, run_crash_worker};
+use mersync_transport::{ProgressEvent, Source, TransferMode, forward_source};
 use std::{collections::BTreeSet, fs, path::PathBuf};
+
+const CRASH_ROOT: &str = "MERSYNC_DOWNLOAD_CRASH_ROOT";
 
 struct Tracking {
     store: Store,
@@ -75,10 +78,9 @@ fn tracking(root: &std::path::Path) -> Tracking {
 #[test]
 #[ignore = "subprocess helper"]
 fn download_crash_worker() {
-    let Some(root) = std::env::var_os("MERSYNC_DOWNLOAD_CRASH_ROOT") else {
+    let Some(root) = crash_worker_root(CRASH_ROOT) else {
         return;
     };
-    let root = PathBuf::from(root);
     let mut source = tracking(&root);
     source.crash = Some(root.join("downloaded"));
     let target = source.latest().unwrap();
@@ -96,12 +98,8 @@ fn process_restart_reuses_downloads_for_same_or_new_target() {
     fs::write(src.join("large"), &bytes).unwrap();
     let repo = Store::new(root.join("repo")).unwrap();
     let first = mersync_publisher::publish(&src, &repo, Default::default(), false).unwrap();
-    let exit = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "download_crash_worker", "--ignored"])
-        .env("MERSYNC_DOWNLOAD_CRASH_ROOT", root)
-        .status()
-        .unwrap();
-    assert_eq!(exit.code(), Some(77));
+    let exit = run_crash_worker("download_crash_worker", CRASH_ROOT, root);
+    assert_eq!(exit, Some(77));
     assert_eq!(active_root(&root.join("out")).unwrap(), None);
     assert!(root.join("state/journal.json").exists());
     assert!(root.join("state/downloads.db").exists());
@@ -114,17 +112,9 @@ fn process_restart_reuses_downloads_for_same_or_new_target() {
     // Interrupt the same target again, after consuming the cached first window.
     struct FailRemaining(Tracking);
     impl Source for FailRemaining {
-        fn object(&mut self, id: Id) -> Result<Object> {
-            self.0.object(id)
-        }
-        fn latest(&mut self) -> Result<Id> {
-            self.0.latest()
-        }
+        forward_source!(0: object, latest, progress);
         fn data(&mut self, _: Id, _: u64) -> Result<Vec<u8>> {
             Err(mersync_core::invalid("interrupted again"))
-        }
-        fn progress(&mut self, event: ProgressEvent) {
-            self.0.progress(event);
         }
     }
     let mut retry = FailRemaining(tracking(root));

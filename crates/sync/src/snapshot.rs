@@ -1,9 +1,7 @@
 use super::*;
 use mersync_store::parse_ref;
-use std::{
-    collections::BTreeMap,
-    io::{Seek, SeekFrom},
-};
+use mersync_transport::forward_source;
+use std::{collections::BTreeMap, os::unix::fs::FileExt};
 
 /// Per-run staging state: the first staged member of each hardlink group, and
 /// whether the installed tree is untrusted and must be rebuilt rather than linked.
@@ -80,17 +78,26 @@ pub struct PendingSync {
     pub phase: &'static str,
 }
 
-/// Inspect the journal without recovering or changing the transaction.
-pub fn pending_sync(state: &Path) -> Result<Option<PendingSync>> {
-    let path = state.join("journal.json");
-    let bytes = match bounded_read(&path, 65536) {
+/// The activation journal of an unfinished sync, in the state directory.
+pub const JOURNAL: &str = "journal.json";
+
+/// Read the activation journal, or `None` if no sync is unfinished.
+fn read_journal(state: &Path) -> Result<Option<Journal>> {
+    let bytes = match bounded_read(&state.join(JOURNAL), 65536) {
         Ok(bytes) => bytes,
         Err(mersync_core::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(None);
         }
         Err(e) => return Err(e),
     };
-    let journal: Journal = serde_json::from_slice(&bytes).or_invalid()?;
+    serde_json::from_slice(&bytes).or_invalid().map(Some)
+}
+
+/// Inspect the journal without recovering or changing the transaction.
+pub fn pending_sync(state: &Path) -> Result<Option<PendingSync>> {
+    let Some(journal) = read_journal(state)? else {
+        return Ok(None);
+    };
     Ok(Some(PendingSync {
         target: journal.target,
         previous: journal.previous,
@@ -114,12 +121,7 @@ pub struct SyncResult {
 fn validate_root(source: &mut dyn Source, root: Id) -> Result<()> {
     let mut d = Directory::new(source, root)?;
     while let Some(e) = d.next(source)? {
-        // Root entries are installed one by one, so they must be plain names.
-        if e.name == STATE_DIR || e.name.contains('/') {
-            return Err(invalid(
-                "snapshot root contains the reserved .mersync entry or nested paths",
-            ));
-        }
+        check_root_entry(&e.name)?;
     }
     Ok(())
 }
@@ -132,23 +134,8 @@ struct ReuseSource<'a> {
     reused: u64,
 }
 impl Source for ReuseSource<'_> {
-    fn progress(&mut self, event: ProgressEvent) {
-        self.source.progress(event);
-    }
-    /// Delegate metadata reads to the underlying source.
-    fn object(&mut self, id: Id) -> Result<Object> {
-        self.source.object(id)
-    }
-    fn cached_object(&mut self, id: Id) -> Result<Option<Object>> {
-        self.source.cached_object(id)
-    }
-    fn prefetch(&mut self, ids: &[Id]) {
-        self.source.prefetch(ids);
-    }
-    /// Delegate latest-snapshot lookup to the underlying source.
-    fn latest(&mut self) -> Result<Id> {
-        self.source.latest()
-    }
+    forward_source!(source: object, cached_object, latest, transfer_mode, prefetch, pending,
+        clear_pending, keep_root, reused_data, progress);
     /// Reuse a verified local chunk when available, otherwise fetch it from the source.
     fn data(&mut self, id: Id, length: u64) -> Result<Vec<u8>> {
         if let Some(b) = self.local(id, length)? {
@@ -182,9 +169,8 @@ impl ReuseSource<'_> {
             && n == length
         {
             let mut b = vec![0; length as usize];
-            self.file.seek(SeekFrom::Start(offset))?;
             // A damaged predecessor may be short; such chunks are downloaded instead.
-            if self.file.read_exact(&mut b).is_ok() && mersync_core::data_id(&b) == id {
+            if self.file.read_exact_at(&mut b, offset).is_ok() && mersync_core::data_id(&b) == id {
                 self.source.reused_data();
                 self.source.progress(ProgressEvent::Reused(length));
                 self.reused += 1;
@@ -195,6 +181,22 @@ impl ReuseSource<'_> {
     }
 }
 
+/// A source of verified cached metadata only, which never reads the network.
+struct CachedOnly<'a>(&'a mut dyn Source);
+impl Source for CachedOnly<'_> {
+    fn object(&mut self, id: Id) -> Result<Object> {
+        self.0
+            .cached_object(id)?
+            .ok_or_else(|| invalid("object not cached"))
+    }
+    fn data(&mut self, _id: Id, _length: u64) -> Result<Vec<u8>> {
+        Err(invalid("payload is not cached"))
+    }
+    fn latest(&mut self) -> Result<Id> {
+        Err(invalid("no latest snapshot in the cache"))
+    }
+}
+
 /// Read a predecessor's chunk tree exclusively from the verified cache. Old
 /// clients or partial caches fall back to local chunking, never remote old trees.
 fn cached_chunks(
@@ -202,48 +204,17 @@ fn cached_chunks(
     root: Option<Id>,
     size: u64,
     out: &mut BTreeMap<Id, (u64, u64)>,
-) -> Result<bool> {
-    fn visit(
-        source: &mut dyn Source,
-        id: Id,
-        depth: usize,
-        offset: &mut u64,
-        out: &mut BTreeMap<Id, (u64, u64)>,
-    ) -> Result<Option<(u64, u64)>> {
-        if depth > MAX_DEPTH {
-            return Ok(None);
-        }
-        let Some(Object::ChunkListNode { leaves, branches }) = source.cached_object(id)? else {
-            return Ok(None);
-        };
-        let start = *offset;
-        let mut count = 0u64;
-        for c in leaves {
-            out.entry(c.id).or_insert((*offset, c.length));
-            *offset = offset
-                .checked_add(c.length)
-                .ok_or_else(|| invalid("chunk offset overflow"))?;
-            count += 1;
-        }
-        for b in branches {
-            let Some((bytes, chunks)) = visit(source, b.id, depth + 1, offset, out)? else {
-                return Ok(None);
-            };
-            if bytes != b.bytes || chunks != b.chunks {
-                return Ok(None);
-            }
-            count = count
-                .checked_add(chunks)
-                .ok_or_else(|| invalid("chunk count overflow"))?;
-        }
-        Ok(Some((*offset - start, count)))
-    }
-    match root {
-        None => Ok(size == 0),
-        Some(root) => {
-            Ok(visit(source, root, 0, &mut 0, out)?.is_some_and(|(bytes, _)| bytes == size))
-        }
-    }
+) -> bool {
+    let Some(root) = root else {
+        return size == 0;
+    };
+    let mut offset = 0u64;
+    tree::chunks(&mut CachedOnly(source), root, |_, id, length| {
+        out.entry(id).or_insert((offset, length));
+        offset = offset.saturating_add(length);
+        Ok(())
+    })
+    .is_ok_and(|(bytes, _)| bytes == size)
 }
 
 /// Reconstruct a file using verified chunks from its installed predecessor where possible.
@@ -265,16 +236,13 @@ pub(super) fn materialize_reusing_file(
         Ok(file) if file.metadata()?.is_file() => file,
         _ => return Ok((materialize_file(source, id, path)?, 0)),
     };
-    let Object::File {
+    let tree::FileObject {
         params, tree, size, ..
-    } = source.object(old)?
-    else {
-        return Err(invalid("expected File"));
-    };
+    } = tree::file(source, old)?;
     let mut chunks = BTreeMap::new();
     // Retained hash trees describe predecessor offsets without reading or hashing
     // the whole file first. Every reused chunk is still verified on read.
-    let cached = cached_chunks(source, tree, size, &mut chunks)?;
+    let cached = cached_chunks(source, tree, size, &mut chunks);
     if !cached {
         chunks.clear();
         let mut offset = 0u64;
@@ -405,14 +373,9 @@ fn kept_file_matches(
     links: &MaterializedLinks,
     staged: &Path,
 ) -> Result<bool> {
-    let Object::File { size, metadata, .. } = source.object(id)? else {
-        return Err(invalid("expected File"));
-    };
-    let matches = fs::symlink_metadata(installed).is_ok_and(|m| {
-        m.is_file()
-            && m.len() == size
-            && mersync_publisher::selected(&m, metadata.mtime.is_some(), true) == metadata
-    });
+    let file = tree::file(source, id)?;
+    let matches =
+        fs::symlink_metadata(installed).is_ok_and(|m| file_matches(&m, file.size, &file.metadata));
     if !matches {
         tracing::warn!(
             "{}: installed copy differs from its snapshot; rebuilding",
@@ -458,9 +421,7 @@ fn finish_install(
     meta: &Path,
 ) -> Result<()> {
     let (stage, backup) = transaction_paths(meta, journal)?;
-    let pointer = meta.join("root");
-    let committed = pointer.exists() && parse_ref(&bounded_read(&pointer, 65)?)? == journal.target;
-    if !committed {
+    if active_root(output)? != Some(journal.target) {
         ensure_dir(&backup)?;
         if let Some(previous) = journal.previous {
             let (root, _) = tree::snapshot(source, previous)?;
@@ -485,7 +446,7 @@ fn finish_install(
         // above, so the installed tree is not walked again. One flush makes the installed tree durable before the root marker names it.
         sync_filesystem(output)?;
         source.keep_root(Root::Installed, journal.target)?;
-        write_ref(&pointer, journal.target)?;
+        write_ref(&meta.join("root"), journal.target)?;
     }
     // After the root marker is durable, interrupted cleanup may safely be repeated.
     for path in [backup, stage] {
@@ -509,33 +470,8 @@ struct DownloadSource<'a> {
     resuming: bool,
 }
 impl Source for DownloadSource<'_> {
-    fn object(&mut self, id: Id) -> Result<Object> {
-        self.source.object(id)
-    }
-    fn cached_object(&mut self, id: Id) -> Result<Option<Object>> {
-        self.source.cached_object(id)
-    }
-    fn latest(&mut self) -> Result<Id> {
-        self.source.latest()
-    }
-    fn pending(&mut self, id: Id) -> Result<()> {
-        self.source.pending(id)
-    }
-    fn clear_pending(&mut self, id: Id) -> Result<()> {
-        self.source.clear_pending(id)
-    }
-    fn keep_root(&mut self, root: Root, id: Id) -> Result<()> {
-        self.source.keep_root(root, id)
-    }
-    fn progress(&mut self, event: ProgressEvent) {
-        self.source.progress(event);
-    }
-    fn reused_data(&mut self) {
-        self.source.reused_data();
-    }
-    fn prefetch(&mut self, ids: &[Id]) {
-        self.source.prefetch(ids);
-    }
+    forward_source!(source: object, cached_object, latest, pending, clear_pending, keep_root,
+        progress, reused_data, prefetch);
     fn transfer_mode(&mut self, mode: TransferMode) -> Result<()> {
         // Restarted cold installs must not re-download large speculative blocks
         // containing already cached chunks merely to retrieve a missing chunk.
@@ -649,13 +585,12 @@ fn sync_snapshot_locked(
     let (root, _) = tree::snapshot(source, target)?;
     validate_root(source, root)?;
     Config::bind(state, output)?;
-    let journal_path = state.join("journal.json");
+    let journal_path = state.join(JOURNAL);
 
     // After an interrupted sync the installed files are checked by content.
-    let recovered = journal_path.exists();
-    if recovered {
-        let journal: Journal =
-            serde_json::from_slice(&bounded_read(&journal_path, 65536)?).or_invalid()?;
+    let interrupted = read_journal(state)?;
+    let recovered = interrupted.is_some();
+    if let Some(journal) = interrupted {
         let (stage, _) = transaction_paths(meta, &journal)?;
         if journal.phase == Phase::Installing {
             finish_install(source, &journal, output, meta)?;
@@ -931,11 +866,7 @@ mod tests {
                 &mut MaterializedLinks::default(),
             )
             .unwrap();
-            atomic_write(
-                &meta.join("journal.json"),
-                &serde_json::to_vec(&journal).unwrap(),
-            )
-            .unwrap();
+            atomic_write(&meta.join(JOURNAL), &serde_json::to_vec(&journal).unwrap()).unwrap();
             store.pending(b).unwrap();
             ensure_dir(&backup).unwrap();
             if checkpoint >= 1 {
@@ -978,7 +909,7 @@ mod tests {
             assert!(!output.join("removed").exists());
             assert!(!stage.exists());
             assert!(!backup.exists());
-            assert!(!meta.join("journal.json").exists());
+            assert!(!meta.join(JOURNAL).exists());
         }
     }
 

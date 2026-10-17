@@ -1,4 +1,4 @@
-use mersync_core::{Id, MAX_CHUNK, MAX_METADATA, Object, Result, data_id, invalid};
+use mersync_core::{Id, MAX_CHUNK, MAX_METADATA, Object, Result, check_chunk, data_id, invalid};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -13,13 +13,11 @@ mod lookup;
 pub use config::{STORE_CONFIG, StoreConfig};
 mod metadata;
 mod pack;
-pub use lookup::{
-    LOOKUP_REF, LookupNode, MAX_LOOKUP_BYTES, lookup_id, lookup_url, parse_lookup_ref,
-};
+pub use lookup::{LOOKUP_REF, LookupNode, MAX_LOOKUP_BYTES, lookup_url, parse_lookup_ref};
 mod refs;
 pub use pack::{
-    INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, PackIndex, encode_index, index_id,
-    pack_url, parse_index, parse_list,
+    INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, PackIndex, pack_url, parse_index,
+    parse_list,
 };
 pub use refs::{NamedRef, RefCatalog, validate_ref_name};
 static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -101,7 +99,7 @@ pub fn write_ref(path: &Path, id: Id) -> Result<()> {
 }
 
 /// Create `path` if needed and lock it exclusively without blocking.
-pub fn lock_file(path: &Path) -> Result<File> {
+fn lock_file(path: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -132,17 +130,83 @@ fn blob_id(b: Vec<u8>) -> Result<Id> {
         .map_err(|_| invalid("invalid database ID"))?))
 }
 
+/// Run a query whose first column is an object ID and collect the IDs.
+fn query_ids<C: FromIterator<Id>>(
+    c: &rusqlite::Connection,
+    sql_text: &str,
+    args: impl rusqlite::Params,
+) -> Result<C> {
+    let mut stmt = c.prepare(sql_text).map_err(sql)?;
+    stmt.query_map(args, |r| r.get::<_, Vec<u8>>(0))
+        .map_err(sql)?
+        .map(|r| blob_id(r.map_err(sql)?))
+        .collect()
+}
+
+/// Pack ID bytes, offset and length as read from three database columns.
+type LocationRow = (Vec<u8>, u64, u32);
+/// Read a location from three consecutive database columns starting at `at`.
+fn location_row(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<LocationRow> {
+    Ok((row.get(at)?, row.get(at + 1)?, row.get(at + 2)?))
+}
+/// Convert a database location row, validating the pack ID length.
+fn to_location((pack, offset, length): LocationRow) -> Result<Location> {
+    Ok(Location {
+        pack: blob_id(pack)?,
+        offset,
+        length,
+    })
+}
+
 /// Replace a file atomically using a temporary file in the same directory.
 /// Sync the file before renaming it and the parent directory after the rename.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or_else(|| invalid("missing parent"))?;
     ensure_dir(parent)?;
-    let tmp = parent.join(format!(".tmp-{}", unique()));
+    write_synced(path, bytes)?;
+    sync_dir(parent)
+}
+
+/// Write a file durably through a synced temporary file, without syncing its directory.
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_file_name(format!(".tmp-{}", unique()));
     let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     fs::rename(&tmp, path)?;
-    sync_dir(parent)
+    Ok(())
+}
+
+/// Remove a file and sync its directory; returns whether it existed.
+fn remove_durable(path: &Path) -> Result<bool> {
+    let removed = remove_if_present(path)?;
+    if removed {
+        sync_dir(path.parent().ok_or_else(|| invalid("missing parent"))?)?;
+    }
+    Ok(removed)
+}
+
+/// A private temporary directory of a store, removed when dropped.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Remove the directory, reporting failure (dropping ignores it).
+    pub fn close(mut self) -> Result<()> {
+        fs::remove_dir_all(std::mem::take(&mut self.0))?;
+        Ok(())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 }
 
 /// Read a regular file without following a final symlink.
@@ -201,7 +265,6 @@ pub struct Store {
     db: Option<std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>>,
     packs: Option<std::sync::Arc<pack::Index>>,
     writer: Option<std::sync::Arc<std::sync::Mutex<Option<pack::Writer>>>>,
-    verify: Verify,
     config: StoreConfig,
 }
 
@@ -238,10 +301,7 @@ impl Store {
         }
         ensure_dir(&root.join("private/tmp"))?;
         if !existing {
-            atomic_write(
-                &root.join(STORE_CONFIG),
-                &serde_json::to_vec_pretty(&config).map_err(|e| invalid(e.to_string()))?,
-            )?;
+            config.write(&root)?;
         }
         // Install Apache's directory-level deny rule on new and existing stores.
         // Preserve administrator configuration, but never follow a symlink here.
@@ -265,7 +325,6 @@ impl Store {
             root,
             db: None,
             writer: None,
-            verify: config.verify_existing,
             config,
         };
         // Bring the lookup table up to date unless another writer is active.
@@ -275,8 +334,18 @@ impl Store {
 
     /// Select how existing objects are checked before reuse.
     pub fn with_verify(mut self, verify: Verify) -> Self {
-        self.verify = verify;
+        self.config.verify_existing = verify;
         self
+    }
+
+    /// Create a uniquely named directory under `private/tmp`.
+    pub fn temp_dir(&self, prefix: &str) -> Result<TempDir> {
+        let path = self
+            .root
+            .join("private/tmp")
+            .join(format!("{prefix}-{}", unique()));
+        ensure_dir(&path)?;
+        Ok(TempDir(path))
     }
 
     /// Return the directory containing published v1 references.
@@ -291,7 +360,7 @@ impl Store {
         read: impl FnOnce() -> Result<Vec<u8>>,
         b: &[u8],
     ) -> Result<()> {
-        if len != b.len() as u64 || (self.verify == Verify::Full && read()? != b) {
+        if len != b.len() as u64 || (self.config.verify_existing == Verify::Full && read()? != b) {
             return Err(invalid("existing object corruption"));
         }
         Ok(())
@@ -299,10 +368,10 @@ impl Store {
 
     /// Location of an object inside a published pack.
     pub fn locate(&self, id: Id) -> Result<Option<Location>> {
-        if self.packs.is_none() {
-            return Ok(None);
+        match &self.packs {
+            Some(index) => index.get(id),
+            None => Ok(None),
         }
-        self.pack_locate(id)
     }
 
     /// Read raw object bytes from the active backend, including an unpublished batch.
@@ -326,10 +395,8 @@ impl Store {
         if length > MAX_CHUNK as u64 {
             return Err(invalid("chunk length limit"));
         }
-        let b = self.read(id, MAX_CHUNK)?;
-        if b.len() as u64 != length || data_id(&b) != id {
-            return Err(invalid("chunk digest/length mismatch"));
-        }
+        let b = self.read(id, length as usize)?;
+        check_chunk(id, length, &b)?;
         Ok(b)
     }
 
@@ -343,8 +410,7 @@ impl Store {
 
     /// Encode and store a metadata object, returning its content-derived ID.
     pub fn put_object(&self, o: &Object) -> Result<Id> {
-        let b = o.encode()?;
-        let id = mersync_core::hash(o.tag(), &b);
+        let (b, id) = o.encode_with_id()?;
         self.put(id, &b)?;
         Ok(id)
     }
@@ -378,12 +444,28 @@ impl Store {
     pub fn has_latest(&self) -> bool {
         self.refs().join("latest").exists()
     }
+    /// The latest published snapshot, or `None` before the first publication.
+    pub fn latest_opt(&self) -> Result<Option<Id>> {
+        if self.has_latest() {
+            self.latest().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    /// Marker file of a root being downloaded into a published store.
+    fn pending_path(&self, id: Id) -> PathBuf {
+        self.root.join("private/pending").join(id.to_string())
+    }
+    /// Marker file of a root protected from GC in a published store.
+    fn retained_path(&self, id: Id) -> PathBuf {
+        self.root.join("private/retained").join(id.to_string())
+    }
     /// Mark a root as being downloaded; GC refuses to run until it is cleared.
     pub fn pending(&self, id: Id) -> Result<()> {
         if self.db.is_some() {
             return self.db_ref("pending", id, true);
         }
-        write_ref(&self.root.join("private/pending").join(id.to_string()), id)
+        write_ref(&self.pending_path(id), id)
     }
 
     /// Remove a root's pending-download marker, succeeding if it is already absent.
@@ -391,21 +473,23 @@ impl Store {
         if self.db.is_some() {
             return self.db_ref("pending", id, false);
         }
-        let path = self.root.join("private/pending").join(id.to_string());
-        if remove_if_present(&path)? {
-            sync_dir(path.parent().unwrap())?;
-        }
+        remove_durable(&self.pending_path(id))?;
         Ok(())
     }
 
     /// Protect a published root and its content from store GC.
     pub fn retain(&self, id: Id) -> Result<()> {
+        self.retain_ref(id)?;
+        self.write_ref_catalog()
+    }
+
+    /// `retain` without refreshing the public catalog.
+    fn retain_ref(&self, id: Id) -> Result<()> {
         if self.db.is_some() {
             return Err(invalid("a metadata cache keeps roots with set_root"));
         }
         self.flush_publication()?;
-        write_ref(&self.root.join("private/retained").join(id.to_string()), id)?;
-        self.write_ref_catalog()
+        write_ref(&self.retained_path(id), id)
     }
 
     /// Release a retained snapshot. The caller must hold the writer lock.
@@ -419,11 +503,7 @@ impl Store {
         if self.has_latest() && self.latest()? == id {
             return Err(invalid("cannot forget the latest snapshot"));
         }
-        let path = self.root.join("private/retained").join(id.to_string());
-        let removed = remove_if_present(&path)?;
-        if removed {
-            sync_dir(path.parent().unwrap())?;
-        }
+        let removed = remove_durable(&self.retained_path(id))?;
         self.write_ref_catalog()?;
         Ok(removed)
     }
@@ -436,7 +516,7 @@ impl Store {
 
     /// Flush pending objects, retain `id`, and atomically publish it as the latest root.
     pub fn publish_ref(&self, id: Id) -> Result<()> {
-        self.retain(id)?;
+        self.retain_ref(id)?;
         self.ensure_lookup()?;
         write_ref(&self.refs().join("latest"), id)?;
         self.write_ref_catalog()

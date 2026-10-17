@@ -136,22 +136,22 @@ fn http2_batches_lookup_and_sparse_pack_ranges() {
             actual,
             wanted.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>()
         );
-        assert_eq!(progress.snapshot().requests, source.metrics.requests);
+        assert_eq!(progress.snapshot().requests, source.metrics().requests);
         assert_eq!(
             progress.snapshot().transferred_bytes(),
-            source.metrics.chunk_bytes
-                + source.metrics.metadata_bytes
-                + source.metrics.prefetch_bytes
+            source.metrics().chunk_bytes
+                + source.metrics().metadata_bytes
+                + source.metrics().prefetch_bytes
         );
         assert_eq!(connections.load(Ordering::SeqCst), 1);
         assert!(
             peak.load(Ordering::SeqCst) > 1,
             "lookup requests must overlap"
         );
-        assert!(source.metrics.max_in_flight > 1);
+        assert!(source.metrics().max_in_flight > 1);
         eprintln!(
             "HTTP/2 mode {fallback}: {} requests, peak {} overlapping streams, one connection",
-            source.metrics.requests,
+            source.metrics().requests,
             peak.load(Ordering::SeqCst)
         );
         let requests = seen.lock().unwrap();
@@ -191,17 +191,14 @@ fn progress_counts_bytes_before_a_response_finishes() {
     cache
         .add_index(
             pack,
-            &mersync_store::PackIndex {
-                packs: Default::default(),
-                entries: vec![(
-                    id,
-                    mersync_store::Location {
-                        pack,
-                        offset: 0,
-                        length: bytes.len() as u32,
-                    },
-                )],
-            },
+            &[(
+                id,
+                mersync_store::Location {
+                    pack,
+                    offset: 0,
+                    length: bytes.len() as u32,
+                },
+            )],
         )
         .unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

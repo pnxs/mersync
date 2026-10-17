@@ -51,7 +51,7 @@ impl Config {
         let (state_abs, output_abs) = (state.canonicalize()?, output.canonicalize()?);
         match Self::load(state)? {
             Some(config) => {
-                if state.join(&config.output).canonicalize().ok().as_ref() != Some(&output_abs) {
+                if config.output_dir(state).ok() != Some(output_abs) {
                     return Err(invalid("state belongs to another directory"));
                 }
                 Ok(config)

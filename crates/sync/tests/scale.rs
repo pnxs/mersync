@@ -84,10 +84,7 @@ impl Source for Million {
             }
             999 => Object::File {
                 size: 3,
-                digest: Id(*mersync_core::file_hasher()
-                    .update(b"new")
-                    .finalize()
-                    .as_bytes()),
+                digest: mersync_core::file_hasher().update(b"new").finalize().into(),
                 tree: Some(id(777)),
                 params: Params::default(),
                 metadata: Metadata::default(),

@@ -1,10 +1,18 @@
-use super::elapsed;
-use super::{
-    Id, Object, OrInvalid, Output, Path, PathBuf, Result, Store, bytes, invalid, json, plural,
+use crate::{
+    Output, Workdir,
+    auth::RemoteOptions,
+    fmt::{bytes, elapsed, plural},
 };
 use clap::{Args, Subcommand, ValueEnum};
-use mersync_store::{INDEX_LIST, STORE_CONFIG, StoreConfig, Verify};
-use std::time::Instant;
+use mersync_core::{Id, OrInvalid, Result, invalid};
+use mersync_store::{INDEX_LIST, NamedRef, STORE_CONFIG, Store, StoreConfig, Verify};
+use mersync_sync::{resolve_target, tree};
+use mersync_transport::{Source, UrlSource};
+use serde_json::json;
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum VerifyExisting {
@@ -107,11 +115,8 @@ pub struct ReadSource {
     /// Override the configured source URL.
     #[arg(long, conflicts_with = "store")]
     url: Option<String>,
-    /// Permit plain HTTP for an explicitly supplied URL.
-    #[arg(long)]
-    allow_http: bool,
     #[command(flatten)]
-    auth: super::auth::AuthOptions,
+    remote: RemoteOptions,
 }
 
 #[derive(Subcommand)]
@@ -193,7 +198,7 @@ pub enum Command {
     },
 }
 
-pub fn gc(store: &Store, apply: bool, out: &Output) -> Result<()> {
+fn gc(store: &Store, apply: bool, out: &Output) -> Result<()> {
     let result = mersync_sync::gc::collect(store, !apply)?;
     out.emit(serde_json::to_value(&result).or_invalid()?, || {
         let what = format!(
@@ -213,139 +218,56 @@ pub fn gc(store: &Store, apply: bool, out: &Output) -> Result<()> {
     })
 }
 
+/// The given store path, or else the local store the current mersync directory follows.
+fn store_path(cwd: &Path, store: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = store {
+        return Ok(cwd.join(path));
+    }
+    let dir = Workdir::find(cwd)?;
+    let url = dir.config.url.as_deref().ok_or_else(|| {
+        invalid("no store configured; specify a store path or run `mersync init --url URL`")
+    })?;
+    mersync_transport::file_url_path(url)?.ok_or_else(|| {
+        invalid(
+            "store commands require a local store; specify a store path (the configured URL is not file://)",
+        )
+    })
+}
+
+/// Open an existing store (see `store_path`).
+fn open(cwd: &Path, store: Option<PathBuf>) -> Result<Store> {
+    Store::open(store_path(cwd, store)?)
+}
+
 pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
-    let started = Instant::now();
-    let command = match command {
-        Command::Versions { source } => return read_source(source, true, out, cwd),
-        Command::Refs { source } => return read_source(source, false, out, cwd),
-        command => command,
-    };
-    let here = |path: Option<PathBuf>| -> Result<PathBuf> {
-        if let Some(path) = path {
-            return Ok(cwd.join(path));
-        }
-        let dir = super::Workdir::find(cwd)?;
-        let url = dir.config.url.as_deref().ok_or_else(|| {
-            invalid("no store configured; specify a store path or run `mersync init --url URL`")
-        })?;
-        let url = url::Url::parse(url).or_invalid()?;
-        if url.scheme() != "file" {
-            return Err(invalid(
-                "store commands require a local store; specify a store path (the configured URL is not file://)",
-            ));
-        }
-        if url.query().is_some() || url.fragment().is_some() {
-            return Err(invalid("store URL must not contain query or fragment"));
-        }
-        url.to_file_path()
-            .map_err(|_| invalid("store URL must specify a local absolute directory path"))
-    };
-    // A single tag argument is the name in the configured store. Keep the
-    // existing STORE NAME [VERSION] syntax when multiple arguments are given.
-    let command = match command {
-        Command::Tag {
-            store: Some(name),
-            name: None,
-            version,
-            target,
-        } => Command::Tag {
-            store: None,
-            name: Some(
-                name.into_os_string()
-                    .into_string()
-                    .map_err(|_| invalid("invalid ref name"))?,
-            ),
-            version,
-            target,
-        },
-        other => other,
-    };
-    if let Command::Publish {
-        source,
-        store,
-        name,
-        options,
-    } = command
-    {
-        let (source, store_path) = (cwd.join(source), here(store)?);
-        let store = Store::new(&store_path)?;
-        let config = options.apply(store.config().clone())?;
-        let store = store.with_config(config.clone())?;
-        let id = mersync_publisher::publish_named(
-            &source,
-            &store,
-            mersync_publisher::Options {
-                params: config.params(),
-                timestamps: config.timestamps,
-                max_depth: config.max_depth,
-            },
-            name.as_deref(),
-        )?;
-        return out.emit(
-            json!({"root": id, "seconds": started.elapsed().as_secs_f64()}),
-            || {
-                format!(
-                    "Published snapshot {id}\n  from  {}\n  into  {}\n  time  {}\n",
-                    source.display(),
-                    store_path.display(),
-                    elapsed(started)
-                )
-            },
-        );
-    }
-    if let Command::Init { store, options } = command {
-        let path = here(store)?;
-        let config = options.apply(StoreConfig::default())?;
-        let _guard = mersync_store::lock(&path.join("private"))?;
-        if path.join(INDEX_LIST).exists() || path.join(STORE_CONFIG).exists() {
-            return Err(invalid(
-                "store already exists; use `mersync store config` to change its defaults",
-            ));
-        }
-        let mut store = Store::new(&path)?;
-        store.save_config(config)?;
-        store.write_ref_catalog()?;
-        return config_output(out, &store);
-    }
-    if let Command::Config { store, options } = command {
-        let mut store = Store::open(here(store)?)?;
-        let _guard = store.writer_lock()?;
-        if options.has_updates() {
-            let config = options.apply(store.config().clone())?;
-            store.save_config(config)?;
-        }
-        return config_output(out, &store);
-    }
-    let path = match &command {
-        Command::Publish { .. }
-        | Command::Init { .. }
-        | Command::Config { .. }
-        | Command::Versions { .. }
-        | Command::Refs { .. } => unreachable!(),
-        Command::Reindex { store }
-        | Command::Tag { store, .. }
-        | Command::Untag { store, .. }
-        | Command::Status { store }
-        | Command::Retain { store, .. }
-        | Command::Forget { store, .. }
-        | Command::Gc { store, .. } => store,
-    };
-    let store = Store::open(here(path.clone())?)?;
-    if let Command::Gc { apply, .. } = command {
-        return gc(&store, apply, out);
-    }
-    let _guard = store.writer_lock()?;
-    let latest = if store.has_latest() {
-        Some(store.latest()?)
-    } else {
-        None
-    };
-    let mut retained = store.retained()?;
-    retained.sort();
-    retained.dedup();
-    let refs = store.named_refs()?;
     match command {
-        Command::Reindex { .. } => {
+        Command::Versions { source } => read_source(source, true, out, cwd),
+        Command::Refs { source } => read_source(source, false, out, cwd),
+        Command::Publish {
+            source,
+            store,
+            name,
+            options,
+        } => publish(
+            out,
+            &cwd.join(source),
+            &store_path(cwd, store)?,
+            name,
+            options,
+        ),
+        Command::Init { store, options } => init(out, &store_path(cwd, store)?, options),
+        Command::Config { store, options } => {
+            let mut store = open(cwd, store)?;
+            let _guard = store.writer_lock()?;
+            if options.has_updates() {
+                let config = options.apply(store.config().clone())?;
+                store.save_config(config)?;
+            }
+            config_output(out, &store)
+        }
+        Command::Reindex { store } => {
+            let store = open(cwd, store)?;
+            let _guard = store.writer_lock()?;
             let root = store.rebuild_lookup()?;
             store.write_ref_catalog()?;
             out.emit(json!({"lookup": root}), || {
@@ -353,31 +275,29 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
             })
         }
         Command::Tag {
+            store,
             name,
             version,
             target,
-            ..
         } => {
-            let name = name.ok_or_else(|| invalid("a ref name is required"))?;
-            store.check_new_ref(&name)?;
-            let target = target.or(version).unwrap_or_else(|| "latest".into());
-            let id = if target == "latest" {
-                store.latest()?
-            } else if let Ok(id) = target.parse::<Id>() {
-                id
-            } else {
-                store.named_ref(&target)?.snapshot
+            // A single argument is the name in the configured store; the
+            // STORE NAME [VERSION] syntax remains for multiple arguments.
+            let (store, name) = match (store, name) {
+                (store, Some(name)) => (store, name),
+                (Some(name), None) => (
+                    None,
+                    name.into_os_string()
+                        .into_string()
+                        .map_err(|_| invalid("invalid ref name"))?,
+                ),
+                (None, None) => return Err(invalid("a ref name is required")),
             };
-            mersync_sync::gc::check_snapshot(&store, id)?;
-            let value = store.create_ref(&name, id)?;
-            out.emit(json!(value), || {
-                format!(
-                    "Created {} at {}\n  snapshot {}\n",
-                    value.name, value.created_at, id
-                )
-            })
+            let target = target.or(version).unwrap_or_else(|| "latest".into());
+            tag(out, open(cwd, store)?, &name, &target)
         }
-        Command::Untag { name, apply, .. } => {
+        Command::Untag { store, name, apply } => {
+            let store = open(cwd, store)?;
+            let _guard = store.writer_lock()?;
             let value = store.named_ref(&name)?;
             if store.has_pending()? {
                 return Err(invalid("cannot delete refs while downloads are pending"));
@@ -390,23 +310,10 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
                 else { format!("Would delete ref {name}; run again with --apply.\n") }
             })
         }
-        Command::Status { .. } => {
-            let (objects, size) = store.pack_stats()?;
-            let packs = store.pack_list()?.len();
-            let indexes = store.index_list()?.len();
-            let pending = store.has_pending()?;
-            let root = latest.map(|id| snapshot_root(&store, id)).transpose()?;
-            out.emit(json!({"store": store.root, "latest": latest, "root": root,
-                "config": store.config(), "retained": retained.len(), "named_refs": refs.len(), "objects": objects, "bytes": size,
-                "packs": packs, "indexes": indexes, "pending": pending}), || {
-                format!("Store      {}\nLatest     {}\nRoot       {}\nRetained   {} snapshots\nNamed refs {}\nObjects    {} ({}, indexed payload)\nPacks      {packs}\nIndexes    {indexes}\nPending    {}\n",
-                    store.root.display(), latest.map_or("(none)".into(), |id| id.to_string()),
-                    root.map_or("(none)".into(), |id| id.to_string()), retained.len(), refs.len(), objects,
-                    bytes(size), if pending { "yes (cleanup blocked)" } else { "no" })
-            })
-        }
-        Command::Retain { hash, .. } => {
-            snapshot_root(&store, hash)?;
+        Command::Status { store } => status(out, open(cwd, store)?),
+        Command::Retain { store, hash } => {
+            let store = open(cwd, store)?;
+            let _guard = store.writer_lock()?;
             // Validate reachability before protecting a previously released version.
             mersync_sync::gc::check_snapshot(&store, hash)?;
             store.retain(hash)?;
@@ -414,11 +321,13 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
                 format!("Retained snapshot {hash}.\n")
             })
         }
-        Command::Forget { hash, apply, .. } => {
-            if Some(hash) == latest {
+        Command::Forget { store, hash, apply } => {
+            let store = open(cwd, store)?;
+            let _guard = store.writer_lock()?;
+            if store.latest_opt()? == Some(hash) {
                 return Err(invalid("cannot forget the latest snapshot"));
             }
-            if !retained.contains(&hash) {
+            if !store.retained()?.contains(&hash) {
                 return Err(invalid("snapshot is not retained"));
             }
             if store.has_pending()? {
@@ -434,23 +343,93 @@ pub fn run(command: Command, out: &Output, cwd: &Path) -> Result<()> {
                 else { format!("Would release snapshot {hash}; run again with --apply. Objects remain until garbage collection.\n") }
             })
         }
-        Command::Versions { .. }
-        | Command::Refs { .. }
-        | Command::Gc { .. }
-        | Command::Publish { .. }
-        | Command::Init { .. }
-        | Command::Config { .. } => unreachable!(),
+        Command::Gc { store, apply } => gc(&open(cwd, store)?, apply, out),
     }
 }
 
-fn snapshot_root(store: &Store, id: Id) -> Result<Id> {
-    match store.object(id)? {
-        Object::Snapshot { root, .. } => Ok(root),
-        _ => Err(invalid(format!("{id} is not a snapshot"))),
-    }
+fn publish(
+    out: &Output,
+    source: &Path,
+    store_path: &Path,
+    name: Option<String>,
+    options: ConfigOptions,
+) -> Result<()> {
+    let started = Instant::now();
+    let store = Store::new(store_path)?;
+    let config = options.apply(store.config().clone())?;
+    let store = store.with_config(config.clone())?;
+    let opt = mersync_publisher::Options {
+        params: config.params(),
+        timestamps: config.timestamps,
+        max_depth: config.max_depth,
+    };
+    let id = mersync_publisher::publish_named(source, &store, opt, name.as_deref())?;
+    out.emit(
+        json!({"root": id, "seconds": started.elapsed().as_secs_f64()}),
+        || {
+            format!(
+                "Published snapshot {id}\n  from  {}\n  into  {}\n  time  {}\n",
+                source.display(),
+                store_path.display(),
+                elapsed(started)
+            )
+        },
+    )
 }
 
-fn list_refs(out: &Output, refs: &[mersync_store::NamedRef]) -> Result<()> {
+fn init(out: &Output, path: &Path, options: ConfigOptions) -> Result<()> {
+    let config = options.apply(StoreConfig::default())?;
+    let _guard = mersync_store::lock(&path.join("private"))?;
+    if path.join(INDEX_LIST).exists() || path.join(STORE_CONFIG).exists() {
+        return Err(invalid(
+            "store already exists; use `mersync store config` to change its defaults",
+        ));
+    }
+    let mut store = Store::new(path)?;
+    store.save_config(config)?;
+    store.write_ref_catalog()?;
+    config_output(out, &store)
+}
+
+fn tag(out: &Output, mut store: Store, name: &str, target: &str) -> Result<()> {
+    let _guard = store.writer_lock()?;
+    store.check_new_ref(name)?;
+    let id = resolve_target(&mut store, target)?;
+    mersync_sync::gc::check_snapshot(&store, id)?;
+    let value = store.create_ref(name, id)?;
+    out.emit(json!(value), || {
+        format!(
+            "Created {} at {}\n  snapshot {}\n",
+            value.name, value.created_at, id
+        )
+    })
+}
+
+fn status(out: &Output, mut store: Store) -> Result<()> {
+    let _guard = store.writer_lock()?;
+    let latest = store.latest_opt()?;
+    let mut retained = store.retained()?;
+    retained.sort();
+    retained.dedup();
+    let refs = store.named_refs()?.len();
+    let (objects, size) = store.pack_stats()?;
+    let packs = store.pack_list()?.len();
+    let indexes = store.index_list()?.len();
+    let pending = store.has_pending()?;
+    let root = latest
+        .map(|id| tree::snapshot(&mut store, id).map(|(root, _)| root))
+        .transpose()?;
+    out.emit(json!({"store": store.root, "latest": latest, "root": root,
+        "config": store.config(), "retained": retained.len(), "named_refs": refs, "objects": objects, "bytes": size,
+        "packs": packs, "indexes": indexes, "pending": pending}), || {
+        format!("Store      {}\nLatest     {}\nRoot       {}\nRetained   {} snapshots\nNamed refs {refs}\nObjects    {} ({}, indexed payload)\nPacks      {packs}\nIndexes    {indexes}\nPending    {}\n",
+            store.root.display(), latest.map_or("(none)".into(), |id| id.to_string()),
+            root.map_or("(none)".into(), |id| id.to_string()), retained.len(), objects,
+            bytes(size), if pending { "yes (cleanup blocked)" } else { "no" })
+    })
+}
+
+fn list_refs(out: &Output, refs: &[NamedRef]) -> Result<()> {
     out.emit(json!({"refs": refs}), || {
         if refs.is_empty() {
             return "No named refs.\n".into();
@@ -461,25 +440,26 @@ fn list_refs(out: &Output, refs: &[mersync_store::NamedRef]) -> Result<()> {
     })
 }
 
+/// List protected snapshots (the latest first) with their roots and names.
 fn list_versions(
     out: &Output,
+    source: &mut dyn Source,
     latest: Option<Id>,
-    retained: Vec<Id>,
-    refs: Vec<mersync_store::NamedRef>,
-    mut root_of: impl FnMut(Id) -> Result<Id>,
+    retained: &[Id],
+    refs: &[NamedRef],
 ) -> Result<()> {
-    let mut ids = retained.clone();
-    ids.extend(refs.iter().map(|r| r.snapshot));
-    if let Some(id) = latest {
-        ids.push(id);
-    }
-    ids.sort();
-    ids.dedup();
+    let mut ids: Vec<Id> = retained
+        .iter()
+        .copied()
+        .chain(refs.iter().map(|r| r.snapshot))
+        .chain(latest)
+        .collect();
     ids.sort_by_key(|id| (Some(*id) != latest, *id));
+    ids.dedup();
     let mut rows = Vec::new();
     let mut text = String::new();
     for id in ids {
-        let root = root_of(id)?;
+        let (root, _) = tree::snapshot(source, id)?;
         let is_latest = Some(id) == latest;
         let names: Vec<_> = refs.iter().filter(|r| r.snapshot == id).collect();
         for r in &names {
@@ -499,7 +479,6 @@ fn list_versions(
 }
 
 fn read_source(options: ReadSource, versions: bool, out: &Output, cwd: &Path) -> Result<()> {
-    use mersync_transport::Source;
     let explicit = options.url.or_else(|| {
         options
             .store
@@ -508,45 +487,35 @@ fn read_source(options: ReadSource, versions: bool, out: &Output, cwd: &Path) ->
             .filter(|p| p.contains("://"))
             .map(str::to_owned)
     });
-    if explicit.is_none() {
-        if let Some(path) = options.store {
-            let store = Store::open(cwd.join(path))?;
-            let _guard = store.writer_lock()?;
-            let refs = store.named_refs()?;
-            return if versions {
-                list_versions(
-                    out,
-                    if store.has_latest() {
-                        Some(store.latest()?)
-                    } else {
-                        None
-                    },
-                    store.retained()?,
-                    refs,
-                    |id| snapshot_root(&store, id),
-                )
-            } else {
-                list_refs(out, &refs)
-            };
+    if explicit.is_none()
+        && let Some(path) = options.store
+    {
+        let mut store = Store::open(cwd.join(path))?;
+        let _guard = store.writer_lock()?;
+        let refs = store.named_refs()?;
+        if !versions {
+            return list_refs(out, &refs);
         }
+        let (latest, retained) = (store.latest_opt()?, store.retained()?);
+        return list_versions(out, &mut store, latest, &retained, &refs);
     }
     // Explicit URLs use only explicitly supplied credentials. Implicit sources
     // inherit the clone's URL, HTTP permission, and authentication together.
+    let RemoteOptions { allow_http, auth } = options.remote;
     let temporary;
     let mut source = if let Some(url) = explicit {
         temporary = tempfile::tempdir()?;
-        mersync_transport::UrlSource::with_auth(
+        let cache = Store::metadata(temporary.path())?;
+        UrlSource::with_auth(
             &url,
-            Store::metadata(temporary.path())?,
-            options.allow_http,
-            &options.auth.resolve(cwd)?.unwrap_or_default(),
+            cache,
+            allow_http,
+            &auth.resolve(cwd)?.unwrap_or_default(),
         )?
     } else {
-        let mut dir = super::Workdir::find(cwd)?;
-        if options.allow_http {
-            dir.config.allow_http = true;
-        }
-        if let Some(auth) = options.auth.resolve(cwd)? {
+        let mut dir = Workdir::find(cwd)?;
+        dir.config.allow_http |= allow_http;
+        if let Some(auth) = auth.resolve(cwd)? {
             dir.config.auth = auth;
         }
         dir.source()?
@@ -556,13 +525,10 @@ fn read_source(options: ReadSource, versions: bool, out: &Output, cwd: &Path) ->
     if versions {
         list_versions(
             out,
+            &mut source,
             catalog.latest,
-            catalog.retained,
-            catalog.refs,
-            |id| match source.object(id)? {
-                Object::Snapshot { root, .. } => Ok(root),
-                _ => Err(invalid(format!("{id} is not a snapshot"))),
-            },
+            &catalog.retained,
+            &catalog.refs,
         )
     } else {
         list_refs(out, &catalog.refs)

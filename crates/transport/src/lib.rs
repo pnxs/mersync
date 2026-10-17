@@ -4,7 +4,7 @@ mod ranges;
 pub use auth::AuthConfig;
 pub use progress::{Progress, ProgressEvent, ProgressSnapshot};
 
-use mersync_core::{Id, MAX_CHUNK, MAX_METADATA, Object, OrInvalid, Result, data_id, invalid};
+use mersync_core::{Id, MAX_CHUNK, MAX_METADATA, Object, OrInvalid, Result, check_chunk, invalid};
 use mersync_store::{
     INDEX_LIST, Location, MAX_INDEX_BYTES, MAX_INDEX_LIST_BYTES, Root, Store, bounded_read,
     open_nofollow, pack_url, parse_index, parse_list, parse_ref,
@@ -37,6 +37,10 @@ pub trait Source {
         wanted.iter().map(|&(id, n)| self.data(id, n)).collect()
     }
     fn latest(&mut self) -> Result<Id>;
+    /// The snapshot a public named ref points at.
+    fn named_target(&mut self, _name: &str) -> Result<Id> {
+        Err(invalid("this source has no named refs"))
+    }
     /// Full installations may trade index bytes and bounded read-ahead for fewer roundtrips.
     /// Restore Selective when the operation finishes, including on failure.
     fn transfer_mode(&mut self, _mode: TransferMode) -> Result<()> {
@@ -58,6 +62,95 @@ pub trait Source {
     fn progress(&mut self, _event: ProgressEvent) {}
 }
 
+#[doc(hidden)]
+pub use {mersync_core as __core, mersync_store as __store};
+
+/// Implement the listed `Source` methods of a wrapper by forwarding them to its
+/// `&mut dyn Source` field (a name or tuple index): `forward_source!(field: object,
+/// latest, ...);` inside an
+/// `impl Source` block. Methods that are not listed keep their own definitions.
+#[macro_export]
+macro_rules! forward_source {
+    ($field:tt: $($method:ident),+ $(,)?) => {
+        $($crate::forward_source!(@one $field $method);)+
+    };
+    (@one $f:tt object) => {
+        fn object(&mut self, id: $crate::__core::Id) -> $crate::__core::Result<$crate::__core::Object> {
+            self.$f.object(id)
+        }
+    };
+    (@one $f:tt cached_object) => {
+        fn cached_object(
+            &mut self,
+            id: $crate::__core::Id,
+        ) -> $crate::__core::Result<Option<$crate::__core::Object>> {
+            self.$f.cached_object(id)
+        }
+    };
+    (@one $f:tt data) => {
+        fn data(&mut self, id: $crate::__core::Id, length: u64) -> $crate::__core::Result<Vec<u8>> {
+            self.$f.data(id, length)
+        }
+    };
+    (@one $f:tt data_many) => {
+        fn data_many(
+            &mut self,
+            wanted: &[($crate::__core::Id, u64)],
+        ) -> $crate::__core::Result<Vec<Vec<u8>>> {
+            self.$f.data_many(wanted)
+        }
+    };
+    (@one $f:tt latest) => {
+        fn latest(&mut self) -> $crate::__core::Result<$crate::__core::Id> {
+            self.$f.latest()
+        }
+    };
+    (@one $f:tt named_target) => {
+        fn named_target(&mut self, name: &str) -> $crate::__core::Result<$crate::__core::Id> {
+            self.$f.named_target(name)
+        }
+    };
+    (@one $f:tt transfer_mode) => {
+        fn transfer_mode(&mut self, mode: $crate::TransferMode) -> $crate::__core::Result<()> {
+            self.$f.transfer_mode(mode)
+        }
+    };
+    (@one $f:tt prefetch) => {
+        fn prefetch(&mut self, ids: &[$crate::__core::Id]) {
+            self.$f.prefetch(ids)
+        }
+    };
+    (@one $f:tt pending) => {
+        fn pending(&mut self, id: $crate::__core::Id) -> $crate::__core::Result<()> {
+            self.$f.pending(id)
+        }
+    };
+    (@one $f:tt clear_pending) => {
+        fn clear_pending(&mut self, id: $crate::__core::Id) -> $crate::__core::Result<()> {
+            self.$f.clear_pending(id)
+        }
+    };
+    (@one $f:tt keep_root) => {
+        fn keep_root(
+            &mut self,
+            root: $crate::__store::Root,
+            id: $crate::__core::Id,
+        ) -> $crate::__core::Result<()> {
+            self.$f.keep_root(root, id)
+        }
+    };
+    (@one $f:tt reused_data) => {
+        fn reused_data(&mut self) {
+            self.$f.reused_data()
+        }
+    };
+    (@one $f:tt progress) => {
+        fn progress(&mut self, event: $crate::ProgressEvent) {
+            self.$f.progress(event)
+        }
+    };
+}
+
 impl Source for Store {
     fn pending(&mut self, id: Id) -> Result<()> {
         Store::pending(self, id)
@@ -77,8 +170,12 @@ impl Source for Store {
     fn latest(&mut self) -> Result<Id> {
         Store::latest(self)
     }
+    fn named_target(&mut self, name: &str) -> Result<Id> {
+        Ok(self.named_ref(name)?.snapshot)
+    }
 }
 
+/// Transfer statistics of a `UrlSource`.
 #[derive(Default, Clone, Debug, serde::Serialize)]
 pub struct Metrics {
     pub requests: u64,
@@ -89,29 +186,6 @@ pub struct Metrics {
     /// Speculative ranges and cold-sync blocks containing metadata and/or chunks.
     pub prefetch_bytes: u64,
     pub objects_reused: u64,
-    #[serde(skip)]
-    progress: Option<Progress>,
-}
-
-impl Metrics {
-    fn merge(&mut self, other: Self) {
-        self.requests += other.requests;
-        self.metadata_bytes += other.metadata_bytes;
-        self.chunk_bytes += other.chunk_bytes;
-        self.prefetch_bytes += other.prefetch_bytes;
-        self.max_in_flight = self.max_in_flight.max(other.max_in_flight);
-    }
-
-    fn add(&mut self, bytes: usize, class: Class) {
-        if let Some(progress) = &self.progress {
-            progress.transfer(bytes, class);
-        }
-        *match class {
-            Class::Metadata => &mut self.metadata_bytes,
-            Class::Chunk => &mut self.chunk_bytes,
-            Class::Prefetch => &mut self.prefetch_bytes,
-        } += bytes as u64;
-    }
 }
 
 /// What a response is counted as.
@@ -132,12 +206,15 @@ impl std::fmt::Display for Class {
     }
 }
 
-/// `bytes=a-b` for a range, `whole file` otherwise (for traces).
-fn describe_range(range: Option<(u64, u64)>) -> String {
-    match range {
-        Some((offset, length)) => format!("bytes={offset}-{}", offset + length.max(1) - 1),
-        None => "whole file".into(),
-    }
+/// The HTTP Range header value `bytes=a-b,...`; `None` requests the whole file.
+fn range_header(ranges: &[(u64, u64)]) -> Option<String> {
+    (!ranges.is_empty()).then(|| {
+        let spans: Vec<_> = ranges
+            .iter()
+            .map(|&(a, n)| format!("{a}-{}", a + n.max(1) - 1))
+            .collect();
+        format!("bytes={}", spans.join(","))
+    })
 }
 
 enum Backend {
@@ -151,28 +228,41 @@ enum Backend {
     },
 }
 
+/// Parse a source URL, which must not carry a query, fragment or credentials.
+fn parse_source_url(url: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(url).or_invalid()?;
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid(
+            "source URL must not contain query/fragment/credentials",
+        ));
+    }
+    Ok(url)
+}
+
+/// The local directory of a `file://` source URL, or `None` for other schemes.
+pub fn file_url_path(url: &str) -> Result<Option<std::path::PathBuf>> {
+    let url = parse_source_url(url)?;
+    if url.scheme() != "file" {
+        return Ok(None);
+    }
+    url.to_file_path()
+        .map(Some)
+        .map_err(|_| invalid("file URL must specify a local absolute directory path"))
+}
+
 impl Backend {
     fn open(url: &str, allow_http: bool, auth: &AuthConfig) -> Result<Self> {
         auth.validate()?;
-        let mut base = reqwest::Url::parse(url).or_invalid()?;
-        if base.query().is_some()
-            || base.fragment().is_some()
-            || !base.username().is_empty()
-            || base.password().is_some()
-        {
-            return Err(invalid(
-                "source URL must not contain query/fragment/credentials",
-            ));
-        }
-        if base.scheme() == "file" {
+        if let Some(root) = file_url_path(url)? {
             if !auth.is_empty() {
                 return Err(invalid(
                     "HTTP/TLS authentication options cannot be used with file URLs",
                 ));
             }
-            let root = base
-                .to_file_path()
-                .map_err(|_| invalid("file URL must specify a local absolute directory path"))?;
             let root = root.canonicalize()?;
             let is_dir = |p: &str| {
                 std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.file_type().is_dir())
@@ -182,6 +272,7 @@ impl Backend {
             }
             return Ok(Self::File { root });
         }
+        let mut base = parse_source_url(url)?;
         if !matches!(base.scheme(), "https" | "http") || (!allow_http && base.scheme() != "https") {
             return Err(invalid(
                 "source URL must be a file:// or HTTPS directory URL (or explicit --allow-http)",
@@ -219,11 +310,6 @@ impl Backend {
             credentials,
         })
     }
-}
-
-/// Check that `url` is an acceptable source URL without contacting it.
-pub fn check_url(url: &str, allow_http: bool) -> Result<()> {
-    check_url_with_auth(url, allow_http, &AuthConfig::default())
 }
 
 /// Validate URL, credential references and TLS material without contacting the server.
@@ -306,8 +392,6 @@ struct PackWindow {
     bytes: Vec<u8>,
 }
 
-type FetchRequest = (String, usize, Option<(u64, u64)>);
-
 pub struct UrlSource {
     bulk: bool,
     read_ahead: bool,
@@ -321,13 +405,30 @@ pub struct UrlSource {
     lookup_root: Option<Id>,
     lookup_pages: Stash,
     pub cache: Store,
-    pub metrics: Metrics,
+    /// Request and byte counters, shared with network workers and observers.
+    progress: Progress,
+    max_in_flight: u64,
+    objects_reused: u64,
 }
 
 impl UrlSource {
-    /// Attach live counters shared with network workers.
+    /// Count transfers in `progress`, which observers can read while a sync runs.
+    /// Call this before transferring: earlier counts stay with the previous counters.
     pub fn observe_progress(&mut self, progress: Progress) {
-        self.metrics.progress = Some(progress);
+        self.progress = progress;
+    }
+
+    /// Transfer statistics so far.
+    pub fn metrics(&self) -> Metrics {
+        let s = self.progress.snapshot();
+        Metrics {
+            requests: s.requests,
+            max_in_flight: self.max_in_flight,
+            metadata_bytes: s.metadata_bytes,
+            chunk_bytes: s.chunk_bytes,
+            prefetch_bytes: s.prefetch_bytes,
+            objects_reused: self.objects_reused,
+        }
     }
 
     /// Fetch the public version catalog with the same authentication as sync.
@@ -335,13 +436,6 @@ impl UrlSource {
         let bytes = self.fetch("v1/refs/catalog.json", 16 * 1024 * 1024, None, Class::Metadata)?
             .ok_or_else(|| invalid("store has no version catalog; run `mersync store reindex STORE` on the publisher"))?;
         mersync_store::RefCatalog::decode(&bytes)
-    }
-
-    /// Resolve a public named reference once; callers pin the returned snapshot.
-    pub fn named_target(&mut self, name: &str) -> Result<Id> {
-        mersync_store::validate_ref_name(name)?;
-        let bytes = self.get(&format!("v1/refs/names/{name}"), 4096, Class::Metadata)?;
-        Ok(mersync_store::NamedRef::decode(name, &bytes)?.snapshot)
     }
 
     pub fn new(url: &str, cache: Store, allow_http: bool) -> Result<Self> {
@@ -362,7 +456,9 @@ impl UrlSource {
             lookup_root: None,
             lookup_pages: Stash::default(),
             cache,
-            metrics: Metrics::default(),
+            progress: Progress::default(),
+            max_in_flight: 0,
+            objects_reused: 0,
         })
     }
 
@@ -379,32 +475,30 @@ impl UrlSource {
         range: Option<(u64, u64)>,
         class: Class,
     ) -> Result<Option<Vec<u8>>> {
-        Self::fetch_from(&self.backend, &mut self.metrics, path, limit, range, class)
+        if matches!(self.backend, Backend::Http { .. }) {
+            self.max_in_flight = self.max_in_flight.max(1);
+        }
+        let ranges = range.as_slice();
+        Self::fetch_ranges(&self.backend, &self.progress, path, limit, ranges, class)
     }
 
-    fn fetch_from(
+    /// GET a whole file (no `ranges`) of at most `limit` bytes, or the given byte
+    /// ranges of it, concatenated in request order. Several ranges use one multipart
+    /// request if the server supports it. `None` means 404.
+    fn fetch_ranges(
         backend: &Backend,
-        metrics: &mut Metrics,
+        progress: &Progress,
         path: &str,
         limit: usize,
-        range: Option<(u64, u64)>,
+        ranges: &[(u64, u64)],
         class: Class,
     ) -> Result<Option<Vec<u8>>> {
-        Self::fetch_request(backend, metrics, path, limit, range, class, &[])
-    }
-
-    fn fetch_request(
-        backend: &Backend,
-        metrics: &mut Metrics,
-        path: &str,
-        limit: usize,
-        range: Option<(u64, u64)>,
-        class: Class,
-        multi: &[(u64, u64)],
-    ) -> Result<Option<Vec<u8>>> {
-        if range.is_some_and(|(_, n)| n > limit as u64) {
+        let requested: u64 = ranges.iter().map(|(_, n)| n).sum();
+        if requested > limit as u64 {
             return Err(invalid("oversized source range"));
         }
+        let header = range_header(ranges);
+        let description = header.as_deref().unwrap_or("whole file");
         if let Backend::File { root } = backend {
             let path = root.join(path);
             match std::fs::symlink_metadata(path.parent().unwrap()) {
@@ -413,31 +507,33 @@ impl UrlSource {
                 Err(e) => return Err(e.into()),
                 _ => return Err(invalid("unsafe source object/ref directory")),
             }
-            let b = match range {
-                None => match bounded_read(&path, limit) {
+            let b = if ranges.is_empty() {
+                match bounded_read(&path, limit) {
                     Err(mersync_core::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                         return Ok(None);
                     }
                     r => r?,
-                },
-                Some((offset, length)) => {
-                    let file = match open_nofollow(&path) {
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                        f => f?,
-                    };
-                    if !file.metadata()?.is_file() {
-                        return Err(invalid("source pack is not a regular file"));
-                    }
-                    let mut b = vec![0; length as usize];
-                    file.read_exact_at(&mut b, offset)?;
-                    b
                 }
+            } else {
+                let file = match open_nofollow(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    f => f?,
+                };
+                if !file.metadata()?.is_file() {
+                    return Err(invalid("source pack is not a regular file"));
+                }
+                let mut b = vec![0; requested as usize];
+                let mut at = 0;
+                for &(offset, n) in ranges {
+                    file.read_exact_at(&mut b[at..at + n as usize], offset)?;
+                    at += n as usize;
+                }
+                b
             };
-            metrics.add(b.len(), class);
+            progress.transfer(b.len(), class);
             tracing::debug!(
-                "read {} [{}] -> {} bytes ({class})",
+                "read {} [{description}] -> {} bytes ({class})",
                 path.display(),
-                describe_range(range),
                 b.len()
             );
             return Ok(Some(b));
@@ -450,30 +546,20 @@ impl UrlSource {
         else {
             unreachable!()
         };
-        if range.is_some_and(|(_, n)| n == 0) {
+        if !ranges.is_empty() && requested == 0 {
             return Ok(Some(vec![]));
         }
         let url = base.join(path).or_invalid()?;
-        let limit = range.map_or(limit as u64, |(_, n)| n);
-        let description = if multi.is_empty() {
-            describe_range(range)
-        } else {
-            format!(
-                "bytes={}",
-                multi
-                    .iter()
-                    .map(|&(a, n)| format!("{a}-{}", a + n - 1))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
+        let multi = ranges.len() > 1;
+        // Multipart responses add bounded part headers.
+        let limit = match ranges.len() {
+            0 => limit as u64,
+            1 => requested,
+            n => requested + n as u64 * 4096,
         };
         let mut last = String::new();
         for attempt in 0..4u64 {
-            metrics.requests += 1;
-            if let Some(progress) = &metrics.progress {
-                progress.request();
-            }
-            metrics.max_in_flight = metrics.max_in_flight.max(1);
+            progress.request();
             let started = std::time::Instant::now();
             let mut request = client
                 .get(url.clone())
@@ -481,19 +567,8 @@ impl UrlSource {
             if let Some(credentials) = credentials {
                 request = credentials.apply(request);
             }
-            if let Some((offset, length)) = range {
-                request = request.header(
-                    reqwest::header::RANGE,
-                    format!("bytes={offset}-{}", offset + length - 1),
-                );
-            }
-            if !multi.is_empty() {
-                let value = multi
-                    .iter()
-                    .map(|&(a, n)| format!("{a}-{}", a + n - 1))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                request = request.header(reqwest::header::RANGE, format!("bytes={value}"));
+            if let Some(header) = &header {
+                request = request.header(reqwest::header::RANGE, header);
             }
             match request.send() {
                 Ok(response) => {
@@ -503,15 +578,15 @@ impl UrlSource {
                         tracing::debug!("GET {url} [{description}] -> 404");
                         return Ok(None);
                     }
-                    if !multi.is_empty() && matches!(status.as_u16(), 200 | 400 | 416 | 501) {
+                    if multi && matches!(status.as_u16(), 200 | 400 | 416 | 501) {
                         tracing::debug!(
                             "multi-range unsupported ({status}); retrying separate ranges"
                         );
                         // Drop an ignored/unimplemented response without downloading a pack.
                         drop(response);
-                        return Self::fetch_separate(backend, metrics, path, multi, class);
+                        return Self::fetch_separate(backend, progress, path, ranges, class);
                     }
-                    if range.is_some() && status == reqwest::StatusCode::OK {
+                    if !ranges.is_empty() && status == reqwest::StatusCode::OK {
                         return Err(invalid(format!(
                             "static host ignored the HTTP Range request: {path}"
                         )));
@@ -523,18 +598,22 @@ impl UrlSource {
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("")
                             .to_owned();
-                        if !multi.is_empty()
+                        if multi
                             && !content_type
                                 .to_ascii_lowercase()
                                 .starts_with("multipart/byteranges")
                         {
                             drop(response);
-                            return Self::fetch_separate(backend, metrics, path, multi, class);
+                            return Self::fetch_separate(backend, progress, path, ranges, class);
                         }
                         if response.content_length().is_some_and(|n| n > limit) {
                             return Err(invalid("HTTP object size limit"));
                         }
-                        let expected = range.map(|(_, n)| n).or(response.content_length());
+                        let expected = if ranges.len() == 1 {
+                            Some(requested)
+                        } else {
+                            response.content_length()
+                        };
                         let mut b = Vec::new();
                         let read = (|| -> std::io::Result<()> {
                             let mut response = response.take(limit + 1);
@@ -544,7 +623,7 @@ impl UrlSource {
                                 if n == 0 {
                                     return Ok(());
                                 }
-                                metrics.add(n, class);
+                                progress.transfer(n, class);
                                 b.extend_from_slice(&buffer[..n]);
                             }
                         })();
@@ -562,8 +641,8 @@ impl UrlSource {
                                         status.as_u16(),
                                         started.elapsed().as_millis()
                                     );
-                                    if !multi.is_empty() {
-                                        return ranges::decode(&content_type, &b, multi).map(Some);
+                                    if multi {
+                                        return ranges::decode(&content_type, &b, ranges).map(Some);
                                     }
                                     return Ok(Some(b));
                                 }
@@ -591,23 +670,18 @@ impl UrlSource {
         Err(invalid(format!("HTTP retrieval failed: {path}: {last}")))
     }
 
+    /// Fetch several ranges with one request each, for servers without multipart support.
     fn fetch_separate(
         backend: &Backend,
-        metrics: &mut Metrics,
+        progress: &Progress,
         path: &str,
         ranges: &[(u64, u64)],
         class: Class,
     ) -> Result<Option<Vec<u8>>> {
         let mut out = vec![];
-        for &(offset, length) in ranges {
-            let Some(bytes) = Self::fetch_from(
-                backend,
-                metrics,
-                path,
-                length as usize,
-                Some((offset, length)),
-                class,
-            )?
+        for &range in ranges {
+            let n = range.1 as usize;
+            let Some(bytes) = Self::fetch_ranges(backend, progress, path, n, &[range], class)?
             else {
                 return Ok(None);
             };
@@ -616,10 +690,10 @@ impl UrlSource {
         Ok(Some(out))
     }
 
-    /// Combine disjoint ranges per pack without fetching the intervening gaps.
-    /// Each group is bounded to 16 ranges and 16 MiB of requested bytes.
+    /// Fetch each run's byte range. Over HTTP, disjoint ranges of one pack are combined
+    /// without fetching the intervening gaps: at most 16 ranges and 16 MiB per request.
     fn fetch_runs(&mut self, runs: &[Run], class: Class) -> Result<Vec<Option<Vec<u8>>>> {
-        if self.read_ahead || matches!(self.backend, Backend::File { .. }) {
+        if self.read_ahead {
             return runs
                 .iter()
                 .map(|(pack, start, end, _)| self.pack_range(*pack, *start, *end, class))
@@ -641,124 +715,86 @@ impl UrlSource {
         let mut out = vec![];
         // Limit total response buffers to 64 MiB plus bounded multipart headers.
         for wave in groups.chunks(4) {
-            let results = self.fetch_wave(wave, |backend, metrics, (pack, ranges)| {
+            let results = self.fetch_wave(wave, |backend, progress, (pack, ranges)| {
+                let limit = ranges.iter().map(|(_, n)| *n as usize).sum();
                 let path = pack_url(*pack, "pack");
-                if ranges.len() == 1 {
-                    Self::fetch_from(
-                        backend,
-                        metrics,
-                        &path,
-                        ranges[0].1 as usize,
-                        Some(ranges[0]),
-                        class,
-                    )
-                } else {
-                    let limit = ranges.iter().map(|(_, n)| *n as usize).sum::<usize>()
-                        + ranges.len() * 4096;
-                    Self::fetch_request(backend, metrics, &path, limit, None, class, ranges)
-                }
+                Self::fetch_ranges(backend, progress, &path, limit, ranges, class)
             })?;
             for ((_, ranges), bytes) in wave.iter().zip(results) {
-                if let Some(bytes) = bytes {
-                    let mut at = 0;
-                    for &(_, n) in ranges {
-                        out.push(Some(bytes[at..at + n as usize].to_vec()));
-                        at += n as usize;
+                match bytes {
+                    None => out.extend(ranges.iter().map(|_| None)),
+                    Some(bytes) if ranges.len() == 1 => out.push(Some(bytes)),
+                    Some(bytes) => {
+                        let mut at = 0;
+                        for &(_, n) in ranges {
+                            out.push(Some(bytes[at..at + n as usize].to_vec()));
+                            at += n as usize;
+                        }
                     }
-                } else {
-                    out.extend(ranges.iter().map(|_| None));
                 }
             }
         }
         Ok(out)
     }
 
-    /// Network workers share the connection pool, never the mutable cache. Each
-    /// wave bounds response memory as well as the number of outstanding requests.
+    /// Fetch whole files of at most `limit` bytes, in waves of 16 concurrent requests.
     fn fetch_many(
         &mut self,
-        requests: &[FetchRequest],
+        paths: &[String],
+        limit: usize,
         class: Class,
     ) -> Result<Vec<Option<Vec<u8>>>> {
-        if requests.len() <= 1 || matches!(self.backend, Backend::File { .. }) {
-            return requests
-                .iter()
-                .map(|(path, limit, range)| self.fetch(path, *limit, *range, class))
-                .collect();
-        }
-        let mut out = Vec::with_capacity(requests.len());
-        tracing::debug!(
-            "lookup batch: {} page requests, concurrency <= 16",
-            requests.len()
-        );
-        for wave in requests.chunks(16) {
-            out.extend(
-                self.fetch_wave(wave, |backend, metrics, (path, limit, range)| {
-                    Self::fetch_from(backend, metrics, path, *limit, *range, class)
-                })?,
+        if paths.len() > 1 {
+            tracing::debug!(
+                "lookup batch: {} page requests, concurrency <= 16",
+                paths.len()
             );
+        }
+        let mut out = Vec::with_capacity(paths.len());
+        for wave in paths.chunks(16) {
+            out.extend(self.fetch_wave(wave, |backend, progress, path| {
+                Self::fetch_ranges(backend, progress, path, limit, &[], class)
+            })?);
         }
         Ok(out)
     }
 
-    /// Execute one bounded HTTP wave in request order. Join every worker and
-    /// merge its metrics even when another request fails, then return the first error.
-    /// Callers choose wave sizes to bound concurrency and response memory.
+    /// Execute one bounded wave of requests and return the results in request order.
+    /// HTTP requests run concurrently: workers share the connection pool and the
+    /// counters, never the mutable cache. Every worker is joined before the first
+    /// error is returned. Callers choose wave sizes to bound concurrency and memory.
     fn fetch_wave<T: Sync>(
         &mut self,
         wave: &[T],
-        fetch: impl Fn(&Backend, &mut Metrics, &T) -> Result<Option<Vec<u8>>> + Sync,
+        fetch: impl Fn(&Backend, &Progress, &T) -> Result<Option<Vec<u8>>> + Sync,
     ) -> Result<Vec<Option<Vec<u8>>>> {
-        let backend = &self.backend;
-        let progress = &self.metrics.progress;
+        let (backend, progress) = (&self.backend, &self.progress);
+        if matches!(backend, Backend::File { .. }) {
+            return wave.iter().map(|r| fetch(backend, progress, r)).collect();
+        }
+        self.max_in_flight = self.max_in_flight.max(wave.len() as u64);
+        if let [request] = wave {
+            return Ok(vec![fetch(backend, progress, request)?]);
+        }
         let results = std::thread::scope(|scope| {
             let handles: Vec<_> = wave
                 .iter()
                 .map(|request| {
                     let fetch = &fetch;
-                    scope.spawn(move || {
-                        let mut metrics = Metrics {
-                            progress: progress.clone(),
-                            ..Default::default()
-                        };
-                        let result = fetch(backend, &mut metrics, request);
-                        (result, metrics)
-                    })
+                    scope.spawn(move || fetch(backend, progress, request))
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().map_err(|_| invalid("HTTP worker panicked")))
-                .collect::<Vec<_>>()
+            handles.into_iter().map(|h| h.join()).collect::<Vec<_>>()
         });
-        self.metrics.max_in_flight = self.metrics.max_in_flight.max(wave.len() as u64);
-        let mut out = Vec::with_capacity(wave.len());
-        let mut error = None;
-        for result in results {
-            match result {
-                Ok((result, metrics)) => {
-                    self.metrics.merge(metrics);
-                    match result {
-                        Ok(bytes) => out.push(bytes),
-                        Err(e) => {
-                            error.get_or_insert(e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    error.get_or_insert(e);
-                }
-            }
-        }
-        match error {
-            Some(e) => Err(e),
-            None => Ok(out),
-        }
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|_| Err(invalid("HTTP worker panicked"))))
+            .collect()
     }
 
     /// Resolve a bounded batch breadth-first, fetching each shared radix page once.
     fn locate_many(&mut self, ids: &[Id]) -> Result<Vec<Location>> {
-        use mersync_store::{LookupNode, MAX_LOOKUP_BYTES, PackIndex, lookup_url};
+        use mersync_store::{LookupNode, MAX_LOOKUP_BYTES, lookup_url};
         loop {
             let mut locations = BTreeMap::new();
             for &id in ids {
@@ -766,7 +802,7 @@ impl UrlSource {
                     locations.insert(id, loc);
                 }
             }
-            if locations.len() == ids.iter().collect::<BTreeSet<_>>().len() {
+            if ids.iter().all(|id| locations.contains_key(id)) {
                 return Ok(ids.iter().map(|id| locations[id]).collect());
             }
             if let Some(root) = self.lookup_root {
@@ -785,31 +821,25 @@ impl UrlSource {
                         .filter(|id| !self.lookup_pages.contains(id))
                         .copied()
                         .collect();
-                    let requests: Vec<_> = missing
-                        .iter()
-                        .map(|&id| (lookup_url(id), MAX_LOOKUP_BYTES, None))
-                        .collect();
-                    let fetched = self.fetch_many(&requests, Class::Metadata)?;
+                    let paths: Vec<_> = missing.iter().map(|&id| lookup_url(id)).collect();
+                    let fetched = self.fetch_many(&paths, MAX_LOOKUP_BYTES, Class::Metadata)?;
+                    let mut nodes = BTreeMap::new();
                     for (id, bytes) in missing.into_iter().zip(fetched) {
                         if let Some(bytes) = bytes {
-                            LookupNode::decode(&bytes, id)?;
+                            nodes.insert(id, LookupNode::decode(&bytes, id)?);
                             self.lookup_pages.insert(id, bytes);
                         }
                     }
-                    let mut nodes = BTreeMap::new();
                     for page in pages {
-                        if let Some(bytes) = self.lookup_pages.get(&page) {
-                            let node = LookupNode::decode(bytes, page)?;
-                            if let LookupNode::Leaf(entries) = &node {
-                                self.cache.add_index(
-                                    page,
-                                    &PackIndex {
-                                        entries: entries.clone(),
-                                        packs: Default::default(),
-                                    },
-                                )?;
-                            }
-                            nodes.insert(page, node);
+                        if !nodes.contains_key(&page)
+                            && let Some(bytes) = self.lookup_pages.get(&page)
+                        {
+                            nodes.insert(page, LookupNode::decode(bytes, page)?);
+                        }
+                    }
+                    for (page, node) in &nodes {
+                        if let LookupNode::Leaf(entries) = node {
+                            self.cache.add_index(*page, entries)?;
                         }
                     }
                     let mut next = vec![];
@@ -846,7 +876,6 @@ impl UrlSource {
     /// Cache newly listed indexes and forget removed ones. Returns false if a listed
     /// index disappeared meanwhile (the publisher merged it), so the list is stale.
     fn load_indexes(&mut self, list: &[u8]) -> Result<bool> {
-        self.refreshes += 1;
         let list = parse_list(list)?;
         let known = self.cache.known_indexes()?;
         tracing::debug!(
@@ -878,13 +907,14 @@ impl UrlSource {
             );
             self.pack_lengths
                 .extend(index.packs.iter().map(|(&id, &n)| (id, n)));
-            self.cache.add_index(*name, &index)?;
+            self.cache.add_index(*name, &index.entries)?;
         }
         Ok(true)
     }
 
     fn refresh(&mut self) -> Result<bool> {
         while self.refreshes < MAX_REFRESHES {
+            self.refreshes += 1;
             let bytes = self.get(mersync_store::LOOKUP_REF, 130, Class::Metadata)?;
             let (_, root) = mersync_store::parse_lookup_ref(&bytes)?;
             self.cache.use_lookup_root(root)?;
@@ -896,7 +926,6 @@ impl UrlSource {
                 }
                 continue;
             }
-            self.refreshes += 1;
             return Ok(true);
         }
         Ok(false)
@@ -1004,8 +1033,7 @@ impl UrlSource {
         Ok(Some(out))
     }
 
-    /// Fetch `[start, end)` of `pack`; a prefetch stashes every indexed object inside.
-    /// `None` if the pack has been removed.
+    /// Fetch `[start, end)` of `pack`; `None` if the pack has been removed.
     fn pack_range(
         &mut self,
         pack: Id,
@@ -1016,21 +1044,13 @@ impl UrlSource {
         if self.read_ahead {
             return self.bulk_range(pack, start, end);
         }
-        let limit = MAX_RANGE.max(MAX_CHUNK.max(MAX_METADATA) as u64) as usize;
-        let range = Some((start, end - start));
-        let Some(bytes) = self.fetch(&pack_url(pack, "pack"), limit, range, class)? else {
-            return Ok(None);
-        };
-        if class != Class::Prefetch {
-            // Requested objects are used directly; only speculative windows are stashed.
-            return Ok(Some(bytes));
-        }
-        for (id, offset, length) in self.cache.pack_range(pack, start, end)? {
-            let at = (offset - start) as usize;
-            self.stash
-                .insert(id, bytes[at..at + length as usize].to_vec());
-        }
-        Ok(Some(bytes))
+        let range = (start, end - start);
+        self.fetch(
+            &pack_url(pack, "pack"),
+            range.1 as usize,
+            Some(range),
+            class,
+        )
     }
 
     /// A pack removed by server GC invalidates cached locations: reload and relocate.
@@ -1082,8 +1102,7 @@ impl UrlSource {
                 return Err(invalid("chunk length limit"));
             }
             if let Some(b) = self.stash.take(id)
-                && b.len() as u64 == n
-                && data_id(&b) == id
+                && check_chunk(id, n, &b).is_ok()
             {
                 out[i] = b;
                 continue;
@@ -1093,7 +1112,7 @@ impl UrlSource {
         let ids: Vec<_> = unresolved.iter().map(|&(_, id, _)| id).collect();
         for ((i, _, n), loc) in unresolved.into_iter().zip(self.locate_many(&ids)?) {
             if loc.length as u64 != n {
-                return Err(invalid("downloaded chunk digest/length mismatch"));
+                return Err(invalid("chunk digest/length mismatch"));
             }
             located.push((loc, i));
         }
@@ -1113,12 +1132,16 @@ impl UrlSource {
                 }
                 continue;
             };
+            if let [(_, i)] = members[..] {
+                // A run of one object is exactly that object.
+                check_chunk(wanted[i].0, wanted[i].1, &bytes)?;
+                out[i] = bytes;
+                continue;
+            }
             for (loc, i) in members {
                 let at = (loc.offset - start) as usize;
                 let b = &bytes[at..at + loc.length as usize];
-                if data_id(b) != wanted[i].0 {
-                    return Err(invalid("downloaded chunk digest/length mismatch"));
-                }
+                check_chunk(wanted[i].0, wanted[i].1, b)?;
                 out[i] = b.to_vec();
             }
         }
@@ -1181,9 +1204,7 @@ impl UrlSource {
 
 impl Source for UrlSource {
     fn progress(&mut self, event: ProgressEvent) {
-        if let Some(progress) = &self.metrics.progress {
-            progress.record(event);
-        }
+        self.progress.record(event);
     }
     fn transfer_mode(&mut self, mode: TransferMode) -> Result<()> {
         let enabled = mode != TransferMode::Selective;
@@ -1223,7 +1244,7 @@ impl Source for UrlSource {
     }
 
     fn reused_data(&mut self) {
-        self.metrics.objects_reused += 1;
+        self.objects_reused += 1;
     }
 
     fn cached_object(&mut self, id: Id) -> Result<Option<Object>> {
@@ -1232,7 +1253,9 @@ impl Source for UrlSource {
         }
         match self.cache.object(id) {
             Ok(object) => Ok(Some(object)),
-            Err(_) => {
+            // The cache is not fully durable: heal a damaged entry by refetching it.
+            Err(e) => {
+                tracing::warn!(%id, %e, "discarding corrupt cached metadata");
                 self.cache.forget_object(id)?;
                 Ok(None)
             }
@@ -1240,19 +1263,10 @@ impl Source for UrlSource {
     }
 
     fn object(&mut self, id: Id) -> Result<Object> {
-        if self.cache.contains(id)? {
-            match self.cache.object(id) {
-                Ok(object) => {
-                    self.metrics.objects_reused += 1;
-                    tracing::trace!("object {id}: local metadata cache");
-                    return Ok(object);
-                }
-                // The cache is not fully durable: heal a damaged entry by refetching it.
-                Err(e) => {
-                    tracing::warn!(%id, %e, "discarding corrupt cached metadata");
-                    self.cache.forget_object(id)?;
-                }
-            }
+        if let Some(object) = self.cached_object(id)? {
+            self.objects_reused += 1;
+            tracing::trace!("object {id}: local metadata cache");
+            return Ok(object);
         }
         if let Some(b) = self.stash.take(id) {
             tracing::trace!("object {id}: prefetched");
@@ -1270,9 +1284,7 @@ impl Source for UrlSource {
             Some(b) => b,
             None => self.pack_object(id, length as usize, Class::Chunk)?,
         };
-        if b.len() as u64 != length || data_id(&b) != id {
-            return Err(invalid("downloaded chunk digest/length mismatch"));
-        }
+        check_chunk(id, length, &b)?;
         Ok(b)
     }
 
@@ -1289,6 +1301,13 @@ impl Source for UrlSource {
 
     fn latest(&mut self) -> Result<Id> {
         parse_ref(&self.get("v1/refs/latest", 65, Class::Metadata)?)
+    }
+
+    /// Resolve a public named reference once; callers pin the returned snapshot.
+    fn named_target(&mut self, name: &str) -> Result<Id> {
+        mersync_store::validate_ref_name(name)?;
+        let bytes = self.get(&format!("v1/refs/names/{name}"), 4096, Class::Metadata)?;
+        Ok(mersync_store::NamedRef::decode(name, &bytes)?.snapshot)
     }
 }
 
@@ -1340,8 +1359,8 @@ mod tests {
         assert!(source.data(data, 5).is_err());
         assert!(!source.cache.contains(data).unwrap());
         assert_eq!(source.object(snapshot).unwrap(), object);
-        assert_eq!(source.metrics.requests, 0);
-        assert_eq!(source.metrics.objects_reused, 1);
+        assert_eq!(source.metrics().requests, 0);
+        assert_eq!(source.metrics().objects_reused, 1);
         source.pending(snapshot).unwrap();
         assert_eq!(
             source.cache.metadata_refs("pending").unwrap(),
@@ -1393,7 +1412,7 @@ mod tests {
             .rev()
             .map(|(id, b)| (*id, b.len() as u64))
             .collect();
-        let before = source.metrics.chunk_bytes;
+        let before = source.metrics().chunk_bytes;
         let got = source.data_many(&wanted).unwrap();
         assert_eq!(
             got,
@@ -1404,7 +1423,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         // Adjacent objects are read as one range.
-        assert_eq!(source.metrics.chunk_bytes - before, 5010);
+        assert_eq!(source.metrics().chunk_bytes - before, 5010);
         assert_eq!(source.cache.known_indexes().unwrap().len(), 1);
         assert_eq!(
             source.cache.metadata_refs("lookup").unwrap(),

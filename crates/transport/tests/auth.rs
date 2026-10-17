@@ -1,31 +1,19 @@
 use mersync_store::Store;
+use mersync_testkit::{HttpServer, Response, Stream};
 use mersync_transport::{AuthConfig, Source, UrlSource};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
-use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
-    path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name)
 }
-trait Connection: Read + Write {}
-impl<T: Read + Write> Connection for T {}
-
+/// A server answering every request with a fixed latest ref, after checking the
+/// Authorization header (401 if it differs) and optionally redirecting the ref.
 struct Server {
     url: String,
-    seen: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
+    http: HttpServer,
 }
 impl Server {
     fn new(tls: bool, auth: Option<String>, redirect: Option<String>) -> Self {
@@ -47,86 +35,37 @@ impl Server {
                     .unwrap(),
             )
         });
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let url = format!("{}://localhost:{port}", if tls { "https" } else { "http" });
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = stop.clone();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let requests = seen.clone();
-        let worker = thread::spawn(move || {
-            while !stopping.load(Ordering::Relaxed) {
-                let (stream, _) = match listener.accept() {
-                    Ok(s) => s,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
-                        continue;
-                    }
-                    Err(e) => panic!("{e}"),
-                };
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                let stream: Box<dyn Connection> = if let Some(config) = &config {
-                    Box::new(rustls::StreamOwned::new(
-                        rustls::ServerConnection::new(config.clone()).unwrap(),
-                        stream,
-                    ))
-                } else {
-                    Box::new(stream)
-                };
-                let mut reader = BufReader::new(stream);
-                let mut request = String::new();
-                if reader.read_line(&mut request).is_err() || request.is_empty() {
-                    continue;
-                }
-                let mut authorization = None;
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                    if let Some((key, value)) = line.split_once(':')
-                        && key.eq_ignore_ascii_case("authorization")
-                    {
-                        authorization = Some(value.trim().to_owned());
-                    }
-                }
-                requests.lock().unwrap().push(request.clone());
-                let response = if authorization != auth {
-                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_owned()
-                } else if request.contains("/v1/refs/latest") && redirect.is_some() {
-                    format!(
-                        "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        redirect.as_ref().unwrap()
-                    )
-                } else {
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: 65\r\nConnection: close\r\n\r\n{}\n",
-                        "12".repeat(32)
-                    )
-                };
-                let _ = reader.get_mut().write_all(response.as_bytes());
-                let _ = reader.get_mut().flush();
+        let wrap = move |stream| -> Box<dyn Stream> {
+            match &config {
+                Some(config) => Box::new(rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(config.clone()).unwrap(),
+                    stream,
+                )),
+                None => Box::new(stream),
+            }
+        };
+        let http = HttpServer::start_with(wrap, move |request| {
+            if request.header("authorization") != auth.as_deref() {
+                Response::new("401 Unauthorized", vec![])
+            } else if let Some(location) = redirect
+                .as_ref()
+                .filter(|_| request.path.contains("/v1/refs/latest"))
+            {
+                let mut response = Response::new("302 Found", vec![]);
+                response.headers.push(format!("Location: {location}"));
+                response
+            } else {
+                Response::new("200 OK", format!("{}\n", "12".repeat(32)))
             }
         });
+        let scheme = if tls { "https" } else { "http" };
         Self {
-            url,
-            seen,
-            stop,
-            worker: Some(worker),
+            url: format!("{scheme}://localhost:{}", http.port),
+            http,
         }
     }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.worker.take().unwrap().join().unwrap();
+    fn seen(&self) -> usize {
+        self.http.requests.lock().unwrap().len()
     }
 }
 fn latest(url: &str, auth: &AuthConfig) -> mersync_core::Result<mersync_core::Id> {
@@ -150,7 +89,7 @@ fn basic_and_bearer_credentials_and_redirects() {
         Some("/redirected/latest".into()),
     );
     assert!(latest(&server.url, &basic).is_ok());
-    assert_eq!(server.seen.lock().unwrap().len(), 2);
+    assert_eq!(server.seen(), 2);
     assert!(latest(&server.url, &AuthConfig::default()).is_err());
 
     let token = tmp.path().join("token");
@@ -169,7 +108,7 @@ fn basic_and_bearer_credentials_and_redirects() {
         Some(format!("{}/latest", other.url)),
     );
     assert!(latest(&redirect.url, &bearer).is_err());
-    assert!(other.seen.lock().unwrap().is_empty());
+    assert_eq!(other.seen(), 0);
 }
 
 #[test]
@@ -193,7 +132,7 @@ fn mutual_tls_requires_client_identity_and_trusted_server() {
     };
     assert!(latest(&server.url, &without_ca).is_err());
     assert!(latest(&server.url.replace("localhost", "127.0.0.1"), &auth).is_err());
-    assert_eq!(server.seen.lock().unwrap().len(), 1);
+    assert_eq!(server.seen(), 1);
 }
 
 #[test]

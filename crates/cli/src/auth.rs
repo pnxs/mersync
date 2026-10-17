@@ -1,7 +1,17 @@
 use clap::Args;
-use mersync_core::{Result, invalid};
+use mersync_core::Result;
 use mersync_transport::AuthConfig;
 use std::path::{Path, PathBuf};
+
+/// How to reach an HTTP(S) store.
+#[derive(Args, Default)]
+pub struct RemoteOptions {
+    /// Permit a plain http:// URL.
+    #[arg(long)]
+    pub allow_http: bool,
+    #[command(flatten)]
+    pub auth: AuthOptions,
+}
 
 #[derive(Args, Default)]
 pub struct AuthOptions {
@@ -21,16 +31,19 @@ pub struct AuthOptions {
     #[arg(long)]
     http_bearer_token_env: Option<String>,
     /// PEM client certificate chain for mutual TLS.
-    #[arg(long)]
+    #[arg(long, requires = "tls_client_key")]
     tls_client_cert: Option<PathBuf>,
     /// Unencrypted PEM private key for mutual TLS.
-    #[arg(long)]
+    #[arg(long, requires = "tls_client_cert")]
     tls_client_key: Option<PathBuf>,
     /// PEM CA bundle to trust in addition to the standard server trust roots.
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
     /// Remove saved HTTP credentials and custom TLS settings.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = [
+        "http_user", "http_password_file", "http_password_env", "http_bearer_token_file",
+        "http_bearer_token_env", "tls_client_cert", "tls_client_key", "tls_ca_cert",
+    ])]
     clear_auth: bool,
 }
 impl AuthOptions {
@@ -45,11 +58,6 @@ impl AuthOptions {
             client_key: self.tls_client_key,
             ca_cert: self.tls_ca_cert,
         };
-        if self.clear_auth && !auth.is_empty() {
-            return Err(invalid(
-                "--clear-auth cannot be combined with authentication options",
-            ));
-        }
         if self.clear_auth {
             return Ok(Some(AuthConfig::default()));
         }

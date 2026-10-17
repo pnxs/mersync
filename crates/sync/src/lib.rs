@@ -9,18 +9,29 @@ use mersync_store::{
     sync_filesystem, unique, write_ref,
 };
 use mersync_transport::{ProgressEvent, Source, TransferMode};
-pub use snapshot::{PendingSync, SyncResult, active_root, pending_sync, sync_snapshot};
+pub use snapshot::{JOURNAL, PendingSync, SyncResult, active_root, pending_sync, sync_snapshot};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, BufWriter, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
-use tree::{Change, Directory, Operation};
+use tree::{Change, Directory, LinkGroups, Operation};
 
 /// Reserved directory for client configuration, metadata and recovery state.
 pub const STATE_DIR: &str = ".mersync";
+
+/// Resolve a target given as `latest`, a snapshot hash or a named ref.
+pub fn resolve_target(source: &mut dyn Source, target: &str) -> Result<Id> {
+    if target == "latest" {
+        return source.latest();
+    }
+    match target.parse() {
+        Ok(id) => Ok(id),
+        Err(_) => source.named_target(target),
+    }
+}
 
 /// Set standard directory permissions or file permissions with the recorded executable bits.
 /// Apply the recorded modification time when one is present.
@@ -38,18 +49,25 @@ fn apply_metadata(path: &Path, metadata: &Metadata, file: bool) -> Result<()> {
     }
     Ok(())
 }
-/// Read a file object and return its length, content digest, chunk-tree root, and metadata.
-fn file_object(source: &mut dyn Source, id: Id) -> Result<(u64, Id, Option<Id>, Metadata)> {
-    match source.object(id)? {
-        Object::File {
-            size,
-            digest,
-            tree,
-            metadata,
-            ..
-        } => Ok((size, digest, tree, metadata)),
-        _ => Err(invalid("expected File")),
+/// Whether `m` is a regular file of `size` bytes with the selected `metadata`.
+fn file_matches(m: &fs::Metadata, size: u64, metadata: &Metadata) -> bool {
+    m.is_file()
+        && m.len() == size
+        && Metadata::selected(m, metadata.mtime.is_some(), true) == *metadata
+}
+/// Whether `m` is a directory with the selected `metadata`.
+fn dir_matches(m: &fs::Metadata, metadata: &Metadata) -> bool {
+    m.is_dir() && Metadata::selected(m, metadata.mtime.is_some(), false) == *metadata
+}
+/// Root entries are installed one by one, so they must be plain names other than the
+/// reserved state directory.
+fn check_root_entry(name: &str) -> Result<()> {
+    if name == STATE_DIR || name.contains('/') {
+        return Err(invalid(
+            "snapshot root contains the reserved .mersync entry or nested paths",
+        ));
     }
+    Ok(())
 }
 /// Chunk bytes requested together while reconstructing a file; bounds client RAM.
 const FETCH_WINDOW: u64 = 8 * 1024 * 1024;
@@ -60,8 +78,14 @@ const FETCH_CHUNKS: usize = 1024;
 ///
 /// # Panics
 /// Panics if `path` has no parent component.
-pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<u64> {
-    let (size, digest, root, metadata) = file_object(source, id)?;
+pub(crate) fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<u64> {
+    let tree::FileObject {
+        size,
+        digest,
+        tree: root,
+        metadata,
+        ..
+    } = tree::file(source, id)?;
     ensure_dir(path.parent().unwrap())?;
     let mut f = OpenOptions::new().create_new(true).write(true).open(path)?;
     let mut hash = mersync_core::file_hasher();
@@ -99,7 +123,7 @@ pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<
             return Err(invalid("chunk tree total/file length mismatch"));
         }
     }
-    if written != size || Id(*hash.finalize().as_bytes()) != digest {
+    if written != size || Id::from(hash.finalize()) != digest {
         return Err(invalid("reconstructed file digest/length mismatch"));
     }
     apply_metadata(path, &metadata, true)?;
@@ -107,40 +131,28 @@ pub fn materialize_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<
 }
 /// Check type, length, selected metadata, and the file content digest.
 fn check_file(source: &mut dyn Source, id: Id, path: &Path) -> Result<()> {
-    let (size, digest, _, metadata) = file_object(source, id)?;
-    let m = fs::symlink_metadata(path)?;
-    if !m.is_file() || m.len() != size {
+    let file = tree::file(source, id)?;
+    if !file_matches(&fs::symlink_metadata(path)?, file.size, &file.metadata) {
         return Err(invalid(format!(
-            "file type/length mismatch: {}",
+            "file type/length/metadata mismatch: {}",
             path.display()
         )));
-    }
-    let actual = mersync_publisher::selected(&m, metadata.mtime.is_some(), true);
-    if actual != metadata {
-        return Err(invalid(format!(
-            "file metadata mismatch: {}",
-            path.display()
-        )));
-    }
-    let mut f = open_nofollow(path)?;
-    let mut h = mersync_core::file_hasher();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
     }
     // The file digest proves the reconstructed content.
-    if Id(*h.finalize().as_bytes()) != digest {
+    let mut h = mersync_core::file_hasher();
+    h.update_reader(open_nofollow(path)?)?;
+    if Id::from(h.finalize()) != file.digest {
         return Err(invalid(format!("file digest mismatch: {}", path.display())));
     }
     Ok(())
 }
+/// Hardlink groups of an installed tree or package, checked against its inodes.
 #[derive(Default)]
 struct HardlinkCheck {
-    groups: BTreeMap<String, (Id, (u64, u64), String, usize)>,
+    groups: LinkGroups,
+    /// Inode of each group's first member seen.
+    group_inodes: BTreeMap<String, (u64, u64)>,
+    /// Identity (group or independent file) of each inode with several links.
     inodes: BTreeMap<(u64, u64), String>,
 }
 impl HardlinkCheck {
@@ -169,38 +181,20 @@ impl HardlinkCheck {
                 return Err(invalid("unexpected hardlink between independent files"));
             }
         }
-        if let Some(anchor) = anchor {
-            if let Some((expected_id, expected_inode, first, count)) = self.groups.get_mut(anchor) {
-                if *expected_id != id || *expected_inode != inode {
-                    return Err(invalid(
-                        "hardlink group does not share its expected file inode",
-                    ));
-                }
-                if relative < first.as_str() {
-                    *first = relative.to_owned();
-                }
-                *count += 1;
-                return Ok(false);
-            }
-            self.groups
-                .insert(anchor.to_owned(), (id, inode, relative.to_owned(), 1));
-        }
-        Ok(true)
-    }
-    /// Check that observed groups match the snapshot's hardlink capability.
-    /// Require at least two members per group and its smallest path as the anchor.
-    fn finish(&self, advertised: bool) -> Result<()> {
-        if advertised == self.groups.is_empty() {
-            return Err(invalid(
-                "snapshot hardlink capability does not match its tree",
-            ));
-        }
-        for (anchor, (_, _, first, count)) in &self.groups {
-            if anchor != first || *count < 2 {
-                return Err(invalid("invalid hardlink group anchor/membership"));
+        let Some(anchor) = anchor else {
+            return Ok(true);
+        };
+        let first = self.groups.add(anchor, id, relative)?;
+        match self.group_inodes.get(anchor) {
+            Some(expected) if *expected != inode => Err(invalid(
+                "hardlink group does not share its expected file inode",
+            )),
+            Some(_) => Ok(first),
+            None => {
+                self.group_inodes.insert(anchor.to_owned(), inode);
+                Ok(first)
             }
         }
-        Ok(())
     }
 }
 /// The structure of one directory listing. A listing at the publisher's depth limit
@@ -264,23 +258,17 @@ fn check_dir(
     if depth > MAX_DEPTH {
         return Err(invalid("tree depth limit"));
     }
-    let m = fs::symlink_metadata(path)?;
-    if !m.is_dir() {
-        return Err(invalid("expected real directory"));
-    }
     let mut d = Directory::new(source, id)?;
-    if mersync_publisher::selected(&m, d.metadata.mtime.is_some(), false) != d.metadata {
+    if !dir_matches(&fs::symlink_metadata(path)?, &d.metadata) {
         return Err(invalid(format!(
-            "directory metadata mismatch: {}",
+            "directory type/metadata mismatch: {}",
             path.display()
         )));
     }
     let mut listing = Listing::default();
     while let Some(e) = d.next(source)? {
-        if depth == 0 && (e.name == STATE_DIR || e.name.contains('/')) {
-            return Err(invalid(
-                "snapshot root contains the reserved .mersync entry or nested paths",
-            ));
+        if depth == 0 {
+            check_root_entry(&e.name)?;
         }
         listing.add(&e.name)?;
         let p = path.join(&e.name);
@@ -293,11 +281,7 @@ fn check_dir(
             Kind::Directory => match empty_dir(source, e.id)? {
                 // Checked here: its children, if any, are in this listing.
                 Some(metadata) => {
-                    let m = fs::symlink_metadata(&p)?;
-                    if !m.is_dir()
-                        || mersync_publisher::selected(&m, metadata.mtime.is_some(), false)
-                            != metadata
-                    {
+                    if !dir_matches(&fs::symlink_metadata(&p)?, &metadata) {
                         return Err(invalid(format!(
                             "directory type/metadata mismatch: {}",
                             p.display()
@@ -328,15 +312,10 @@ fn check_dir(
 }
 /// Verify a tree completely, including every file's content digest.
 pub fn verify_tree(source: &mut dyn Source, target: Id, path: &Path) -> Result<()> {
-    let Object::Snapshot {
-        root, hardlinks, ..
-    } = source.object(target)?
-    else {
-        return Err(invalid("expected Snapshot"));
-    };
+    let (root, _, hardlinks) = tree::snapshot_details(source, target)?;
     let mut links = HardlinkCheck::default();
     check_dir(source, root, path, 0, "", &mut links)?;
-    links.finish(hardlinks)
+    links.groups.finish(hardlinks)
 }
 
 /// Resolve a path against the current directory and normalize dot components lexically.
@@ -366,28 +345,22 @@ pub struct ExportResult {
     pub changes: u64,
     pub bytes_written: u64,
 }
-/// Publish an incremental package with changed payloads under `files/` and a JSON report.
-/// Lock the state and package destination, reuse verified installed chunks where possible,
-/// and retain the target as the export baseline. Verify an existing package instead of replacing it.
-/// The report must be inside the package but outside `files/`; state and package must not overlap.
+/// The change report of a package.
+pub const REPORT: &str = "changes.json";
+/// Publish an incremental package with changed payloads under `files/` and the change
+/// report `changes.json`. Lock the state and package destination, reuse verified
+/// installed chunks where possible, and retain the target as the export baseline.
+/// Verify an existing package instead of replacing it. State and package must not overlap.
 pub fn export_incremental(
     source: &mut dyn Source,
     from: Id,
     to: Id,
     state: &Path,
     output: &Path,
-    changes: &Path,
 ) -> Result<ExportResult> {
     ensure_dir(state)?;
     let _state_lock = lock(state)?;
     let output = absolute(output)?;
-    let changes = absolute(changes)?;
-    let rel = changes
-        .strip_prefix(&output)
-        .map_err(|_| invalid("change report must be inside package"))?;
-    if rel.as_os_str().is_empty() || rel.starts_with("files") {
-        return Err(invalid("change report must be outside files/"));
-    }
     let parent = output
         .parent()
         .ok_or_else(|| invalid("package needs parent"))?;
@@ -400,215 +373,198 @@ pub fn export_incremental(
         return Err(invalid("state/package overlap"));
     }
     tree::snapshot(source, from)?;
-    tree::snapshot(source, to)?;
-    let version = tree::REPORT_VERSION;
     tree::validate_hardlink_groups(source, to)?;
     // The target becomes the baseline of the next export.
     source.keep_root(Root::Exported, to)?;
     if output.exists() {
-        return verify_package(source, from, to, &output, rel);
+        return verify_package(source, from, to, &output);
     }
-    let installed = if let Some(installed) = Config::load(&state)?
+    // An installed copy of the baseline lends its verified chunks.
+    let installed = match Config::load(&state)?
         .map(|c| c.output_dir(&state))
         .transpose()?
     {
-        if active_root(&installed)? == Some(from) && !state.join("journal.json").exists() {
-            if verify_tree(source, from, &installed).is_ok() {
-                Some(installed)
-            } else {
-                None
-            }
-        } else {
-            None
+        Some(dir)
+            if active_root(&dir)? == Some(from)
+                && !state.join(JOURNAL).exists()
+                && verify_tree(source, from, &dir).is_ok() =>
+        {
+            Some(dir)
         }
-    } else {
-        None
+        _ => None,
     };
     let stage = parent.join(format!(".mersync-package-{}", unique()));
     ensure_dir(&stage.join("files"))?;
-    let result = (|| {
-        let spool = stage.join(".changes.ndjson");
-        let mut w = BufWriter::new(File::create(&spool)?);
-        let mut count = 0u64;
-        tree::diff(source, from, to, |c| {
-            serde_json::to_writer(&mut w, &c).or_invalid()?;
-            w.write_all(b"\n")?;
-            count += 1;
-            Ok(())
-        })?;
-        w.flush()?;
-        drop(w);
-        let mut bytes = 0u64;
-        let mut links = snapshot::MaterializedLinks::default();
-        for line in BufReader::new(File::open(&spool)?).lines() {
-            let c: Change = serde_json::from_str(&line?).or_invalid()?;
-            if c.operation != Operation::Delete {
-                let path = stage.join("files").join(&c.path);
-                match c.kind {
-                    Kind::Directory => ensure_dir(&path)?,
-                    Kind::File => {
-                        let id = c.new.ok_or_else(|| invalid("missing target file"))?;
-                        if links.link(c.hardlink.as_deref(), id, &path)? {
-                            continue;
-                        }
-                        bytes = bytes
-                            .checked_add(if let Some(installed) = &installed {
-                                snapshot::materialize_reusing_file(
-                                    source,
-                                    c.new.ok_or_else(|| invalid("missing target file"))?,
-                                    c.old,
-                                    &installed.join(&c.path),
-                                    &path,
-                                )?
-                                .0
-                            } else {
-                                materialize_file(
-                                    source,
-                                    c.new.ok_or_else(|| invalid("missing target file"))?,
-                                    &path,
-                                )?
-                            })
-                            .ok_or_else(|| invalid("written bytes overflow"))?;
-                        links.remember(c.hardlink.as_deref(), id, &path);
-                    }
-                }
-            }
-        }
-        let report = stage.join(rel);
-        ensure_dir(report.parent().unwrap())?;
-        let mut w = BufWriter::new(File::create(&report)?);
-        write!(
-            w,
-            "{{\"version\":{version},\"from\":\"{from}\",\"to\":\"{to}\",\"changes\":["
-        )?;
-        for (i, line) in BufReader::new(File::open(&spool)?).lines().enumerate() {
-            if i > 0 {
-                w.write_all(b",")?;
-            }
-            w.write_all(line?.as_bytes())?;
-        }
-        w.write_all(b"]}\n")?;
-        w.flush()?;
-        w.get_ref().sync_all()?;
-        drop(w);
-        fs::remove_file(spool)?;
-        // One filesystem flush makes every payload durable before publication.
-        mersync_store::sync_filesystem(&stage)?;
-        fs::rename(&stage, &output)?;
-        sync_dir(&parent)?;
-        Ok(ExportResult {
-            from,
-            to,
-            changes: count,
-            bytes_written: bytes,
-        })
-    })();
+    let result = build_package(source, from, to, &stage, installed.as_deref()).and_then(
+        |(changes, bytes_written)| {
+            // One filesystem flush makes every payload durable before publication.
+            sync_filesystem(&stage)?;
+            fs::rename(&stage, &output)?;
+            sync_dir(&parent)?;
+            Ok(ExportResult {
+                from,
+                to,
+                changes,
+                bytes_written,
+            })
+        },
+    );
     if result.is_err() && stage.exists() {
         fs::remove_dir_all(stage)?;
     }
     result
 }
-/// Validate an existing package's report, payload layout, file contents, and hardlink relationships.
-/// Return its change count with zero bytes written, or fail if it conflicts with the requested diff.
-fn verify_package(
+/// Write the payloads and report of a package into `stage`; returns the change count
+/// and payload bytes written.
+fn build_package(
     source: &mut dyn Source,
     from: Id,
     to: Id,
-    path: &Path,
-    report: &Path,
-) -> Result<ExportResult> {
+    stage: &Path,
+    installed: Option<&Path>,
+) -> Result<(u64, u64)> {
+    let spool = stage.join(".changes.ndjson");
+    let count = spool_diff(source, from, to, &spool)?;
+    let mut bytes = 0u64;
+    let mut links = snapshot::MaterializedLinks::default();
+    let mut w = BufWriter::new(File::create(stage.join(REPORT))?);
+    write_report(&mut w, from, to, &spool, |c| {
+        if c.operation == Operation::Delete {
+            return Ok(());
+        }
+        let path = stage.join("files").join(&c.path);
+        if c.kind == Kind::Directory {
+            return ensure_dir(&path);
+        }
+        let id = c.new.ok_or_else(|| invalid("missing target file"))?;
+        if links.link(c.hardlink.as_deref(), id, &path)? {
+            return Ok(());
+        }
+        let written = match installed {
+            Some(installed) => {
+                let original = installed.join(&c.path);
+                snapshot::materialize_reusing_file(source, id, c.old, &original, &path)?.0
+            }
+            None => materialize_file(source, id, &path)?,
+        };
+        bytes = bytes
+            .checked_add(written)
+            .ok_or_else(|| invalid("written bytes overflow"))?;
+        links.remember(c.hardlink.as_deref(), id, &path);
+        Ok(())
+    })?;
+    w.flush()?;
+    w.get_ref().sync_all()?;
+    drop(w);
+    fs::remove_file(spool)?;
+    Ok((count, bytes))
+}
+/// Write the changes between two snapshots to `spool`, one JSON record per line.
+/// Returns the number of changes.
+fn spool_diff(source: &mut dyn Source, from: Id, to: Id, spool: &Path) -> Result<u64> {
+    let mut w = BufWriter::new(File::create(spool)?);
+    let mut count = 0;
+    tree::diff(source, from, to, |c| {
+        serde_json::to_writer(&mut w, &c).or_invalid()?;
+        w.write_all(b"\n")?;
+        count += 1;
+        Ok(())
+    })?;
+    w.flush()?;
+    Ok(count)
+}
+/// Write the JSON change report for the spooled changes, passing each to `each`.
+fn write_report(
+    w: &mut impl Write,
+    from: Id,
+    to: Id,
+    spool: &Path,
+    mut each: impl FnMut(Change) -> Result<()>,
+) -> Result<()> {
     let version = tree::REPORT_VERSION;
+    write!(
+        w,
+        "{{\"version\":{version},\"from\":\"{from}\",\"to\":\"{to}\",\"changes\":["
+    )?;
+    for (i, line) in BufReader::new(File::open(spool)?).lines().enumerate() {
+        let line = line?;
+        if i > 0 {
+            w.write_all(b",")?;
+        }
+        w.write_all(line.as_bytes())?;
+        each(serde_json::from_str(&line).or_invalid()?)?;
+    }
+    w.write_all(b"]}\n")?;
+    Ok(())
+}
+/// Validate an existing package's report, payload layout, file contents, and hardlink relationships.
+/// Return its change count with zero bytes written, or fail if it conflicts with the requested diff.
+fn verify_package(source: &mut dyn Source, from: Id, to: Id, path: &Path) -> Result<ExportResult> {
     if !fs::symlink_metadata(path)?.is_dir() || !fs::symlink_metadata(path.join("files"))?.is_dir()
     {
         return Err(invalid("package must contain real directories"));
     }
-    let temp = path
+    let work = path
         .parent()
         .unwrap()
         .join(format!(".verify-package-{}", unique()));
-    let layout = temp.with_extension("layout");
-    ensure_dir(&layout)?;
-    let spool = temp.with_extension("ndjson");
-    let mut records = BufWriter::new(File::create(&spool)?);
-    let mut count = 0;
-    let result = (|| {
-        tree::diff(source, from, to, |c| {
-            serde_json::to_writer(&mut records, &c).or_invalid()?;
-            records.write_all(b"\n")?;
-            count += 1;
-            Ok(())
-        })?;
-        records.flush()?;
-        let mut w = BufWriter::new(File::create(&temp)?);
-        write!(
-            w,
-            "{{\"version\":{version},\"from\":\"{from}\",\"to\":\"{to}\",\"changes\":["
-        )?;
-        let mut links = HardlinkCheck::default();
-        for (i, line) in BufReader::new(File::open(&spool)?).lines().enumerate() {
-            let line = line?;
-            let c: Change = serde_json::from_str(&line).or_invalid()?;
-            if i > 0 {
-                w.write_all(b",")?;
+    ensure_dir(&work.join("layout"))?;
+    let result = check_package(source, from, to, path, &work);
+    fs::remove_dir_all(work)?;
+    result
+}
+/// `verify_package` using the scratch directory `work`.
+fn check_package(
+    source: &mut dyn Source,
+    from: Id,
+    to: Id,
+    path: &Path,
+    work: &Path,
+) -> Result<ExportResult> {
+    let spool = work.join("changes.ndjson");
+    let layout = work.join("layout");
+    let count = spool_diff(source, from, to, &spool)?;
+    let mut links = HardlinkCheck::default();
+    // Reports are compared by digest.
+    let mut expected = mersync_core::file_hasher();
+    write_report(&mut expected, from, to, &spool, |c| {
+        if c.operation == Operation::Delete {
+            return Ok(());
+        }
+        let p = path.join("files").join(&c.path);
+        match c.kind {
+            Kind::File => {
+                let id = c.new.ok_or_else(|| invalid("missing target file"))?;
+                let marker = layout.join(&c.path);
+                ensure_dir(marker.parent().unwrap())?;
+                File::create(marker)?;
+                if links.observe(c.hardlink.as_deref(), id, &c.path, &p)? {
+                    check_file(source, id, &p)?;
+                }
             }
-            w.write_all(line.as_bytes())?;
-            if c.operation != Operation::Delete {
-                let p = path.join("files").join(&c.path);
-                match c.kind {
-                    Kind::File => {
-                        let marker = layout.join(&c.path);
-                        ensure_dir(marker.parent().unwrap())?;
-                        File::create(marker)?;
-                        if links.observe(c.hardlink.as_deref(), c.new.unwrap(), &c.path, &p)? {
-                            check_file(source, c.new.unwrap(), &p)?;
-                        }
-                    }
-                    Kind::Directory => {
-                        ensure_dir(&layout.join(&c.path))?;
-                        if !fs::symlink_metadata(p)?.is_dir() {
-                            return Err(invalid("missing package directory"));
-                        }
-                    }
+            Kind::Directory => {
+                ensure_dir(&layout.join(&c.path))?;
+                if !fs::symlink_metadata(p)?.is_dir() {
+                    return Err(invalid("missing package directory"));
                 }
             }
         }
-        w.write_all(b"]}\n")?;
-        w.flush()?;
-        drop(w);
-        let mut a = BufReader::new(File::open(&temp)?);
-        let mut b = BufReader::new(File::open(path.join(report))?);
-        let mut x = [0; 65536];
-        let mut y = [0; 65536];
-        let same = loop {
-            let n = a.read(&mut x)?;
-            let m = b.read(&mut y)?;
-            if n != m || x[..n] != y[..m] {
-                break false;
-            }
-            if n == 0 {
-                break true;
-            }
-        };
-        check_layout(&layout, &path.join("files"), 0)?;
-        if !same {
-            return Err(invalid(
-                "existing package report conflicts with requested baseline/target",
-            ));
-        }
-        Ok(ExportResult {
-            from,
-            to,
-            changes: count,
-            bytes_written: 0,
-        })
-    })();
-    drop(records);
-    if temp.exists() {
-        fs::remove_file(temp)?;
+        Ok(())
+    })?;
+    let mut actual = mersync_core::file_hasher();
+    actual.update_reader(File::open(path.join(REPORT))?)?;
+    check_layout(&layout, &path.join("files"), 0)?;
+    if expected.finalize() != actual.finalize() {
+        return Err(invalid(
+            "existing package report conflicts with requested baseline/target",
+        ));
     }
-    fs::remove_file(spool)?;
-    fs::remove_dir_all(layout)?;
-    result
+    Ok(ExportResult {
+        from,
+        to,
+        changes: count,
+        bytes_written: 0,
+    })
 }
 
 /// Compare directory and file types against an expected payload layout.
@@ -632,8 +588,7 @@ fn check_layout(expected: &Path, actual: &Path, depth: usize) -> Result<()> {
             return Err(invalid("package file type mismatch"));
         }
     }
-    let actual_count = fs::read_dir(actual)?.try_fold(0, |n, e| e.map(|_| n + 1))?;
-    if count != actual_count {
+    if count != entry_count(actual, false)? {
         return Err(invalid("unexpected package payload"));
     }
     Ok(())

@@ -60,6 +60,12 @@ impl StoreConfig {
         config.validate()?;
         Ok(config)
     }
+    pub(crate) fn write(&self, root: &Path) -> Result<()> {
+        atomic_write(
+            &root.join(STORE_CONFIG),
+            &serde_json::to_vec_pretty(self).or_invalid()?,
+        )
+    }
 }
 impl Store {
     /// Defaults loaded when the local store is opened.
@@ -70,7 +76,6 @@ impl Store {
     /// Apply defaults to this handle for one operation without changing the file.
     pub fn with_config(mut self, config: StoreConfig) -> Result<Self> {
         config.validate()?;
-        self.verify = config.verify_existing;
         self.config = config;
         Ok(self)
     }
@@ -81,11 +86,7 @@ impl Store {
             return Err(invalid("not a published store"));
         }
         config.validate()?;
-        atomic_write(
-            &self.root.join(STORE_CONFIG),
-            &serde_json::to_vec_pretty(&config).or_invalid()?,
-        )?;
-        self.verify = config.verify_existing;
+        config.write(&self.root)?;
         self.config = config;
         Ok(())
     }

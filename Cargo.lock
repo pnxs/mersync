@@ -759,7 +759,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing-subscriber",
- "url",
 ]
 
 [[package]]

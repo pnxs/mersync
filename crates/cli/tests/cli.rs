@@ -1,13 +1,17 @@
 use mersync_sync::STATE_DIR;
 use std::{fs, path::Path, process::Command};
 
-/// Run mersync in `cwd`; returns stdout, panicking with stderr on failure.
-fn mersync(cwd: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_mersync"))
+/// Run mersync in `cwd`.
+fn run(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_mersync"))
         .current_dir(cwd)
         .args(args)
         .output()
-        .unwrap();
+        .unwrap()
+}
+/// Run mersync in `cwd`; returns stdout, panicking with stderr on failure.
+fn mersync(cwd: &Path, args: &[&str]) -> String {
+    let out = run(cwd, args);
     assert!(
         out.status.success(),
         "mersync {args:?}: {}",
@@ -22,11 +26,7 @@ fn json(cwd: &Path, args: &[&str]) -> serde_json::Value {
 }
 /// Run mersync expecting failure; returns stderr.
 fn fails(cwd: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_mersync"))
-        .current_dir(cwd)
-        .args(args)
-        .output()
-        .unwrap();
+    let out = run(cwd, args);
     assert!(
         !out.status.success(),
         "mersync {args:?} unexpectedly succeeded"
@@ -353,16 +353,6 @@ fn clone_then_sync_update_rollback_and_export() {
 
 #[test]
 fn http_sync_discovers_the_directory_from_subdirectories() {
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
-        thread,
-        time::Duration,
-    };
     let t = tempfile::tempdir().unwrap();
     let cwd = t.path();
     let (src, repo, output) = (cwd.join("source"), cwd.join("repo"), cwd.join("installed"));
@@ -374,56 +364,13 @@ fn http_sync_discovers_the_directory_from_subdirectories() {
         .unwrap()
         .to_owned();
     mersync(cwd, &["store", "tag", "repo", "release-1"]);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    listener.set_nonblocking(true).unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let server_stop = stop.clone();
-    let server = thread::spawn(move || {
-        while !server_stop.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(5)))
-                        .unwrap();
-                    let mut request = Vec::new();
-                    let mut byte = [0];
-                    while !request.ends_with(b"\r\n\r\n") {
-                        if stream.read(&mut byte).unwrap_or(0) == 0 {
-                            break;
-                        }
-                        request.push(byte[0]);
-                    }
-                    let request = String::from_utf8(request).unwrap();
-                    let path = request.split_whitespace().nth(1).unwrap();
-                    let Ok(body) = fs::read(repo.join(path.trim_start_matches('/'))) else {
-                        write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                        continue;
-                    };
-                    // Packs are read with single byte ranges, as nginx serves them.
-                    let range = request.lines().find_map(|l| {
-                        let (a, b) = l.strip_prefix("range: bytes=")?.split_once('-')?;
-                        Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
-                    });
-                    let (status, body) = match range {
-                        Some((a, b)) => ("206 Partial Content", &body[a..=b]),
-                        None => ("200 OK", &body[..]),
-                    };
-                    write!(
-                        stream,
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    )
-                    .unwrap();
-                    stream.write_all(body).unwrap();
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5))
-                }
-                Err(e) => panic!("{e}"),
-            }
+    let server = mersync_testkit::HttpServer::start(move |request| {
+        match fs::read(repo.join(request.path.trim_start_matches('/'))) {
+            Ok(body) => mersync_testkit::Response::file(request, body),
+            Err(_) => mersync_testkit::Response::not_found(),
         }
     });
+    let url = server.url.clone();
     assert!(fails(cwd, &["init", "installed", "--url", &url]).contains("--allow-http"));
     let init = mersync(cwd, &["init", "installed", "--url", &url, "--allow-http"]);
     assert!(init.contains("mersync sync"), "{init}");
@@ -527,8 +474,7 @@ fn http_sync_discovers_the_directory_from_subdirectories() {
         json(&output, &["store", "versions"])["versions"][0]["snapshot"],
         newer
     );
-    stop.store(true, Ordering::Relaxed);
-    server.join().unwrap();
+    drop(server);
     assert!(first.contains("downloaded in"), "{first}");
     assert_eq!(second["result"]["unchanged"], true);
     assert_eq!(fs::read(output.join("hello")).unwrap(), b"hello");
@@ -1088,36 +1034,14 @@ fn authentication_settings_store_references_and_can_be_replaced_or_cleared() {
 
 #[test]
 fn environment_credentials_are_loaded_on_access_and_redacted_from_trace() {
-    use std::io::{BufRead, BufReader, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let worker = std::thread::spawn(move || {
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request = String::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                    break;
-                }
-                request.push_str(&line);
-            }
-            assert!(
-                request
-                    .to_ascii_lowercase()
-                    .contains("authorization: bearer rotated-private-token")
-            );
-            write!(
-                stream,
-                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .unwrap();
-        }
+    let server = mersync_testkit::HttpServer::start(|request| {
+        assert_eq!(
+            request.header("authorization"),
+            Some("Bearer rotated-private-token")
+        );
+        mersync_testkit::Response::new("401 Unauthorized", vec![])
     });
+    let url = server.url.clone();
     let t = tempfile::tempdir().unwrap();
     let init = Command::new(env!("CARGO_BIN_EXE_mersync"))
         .current_dir(t.path())
@@ -1161,7 +1085,7 @@ fn environment_credentials_are_loaded_on_access_and_redacted_from_trace() {
         assert!(!log.contains("rotated-private-token"));
         assert!(!log.contains("initial-private-token"));
     }
-    worker.join().unwrap();
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
 #[test]

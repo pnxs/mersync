@@ -199,8 +199,7 @@ fn incremental_packages_record_topology_only_changes_and_link_payloads() {
     let state = t.path().join("state");
     let package = t.path().join("package");
     let report = package.join("changes.json");
-    let result =
-        export_incremental(&mut store, baseline, linked, &state, &package, &report).unwrap();
+    let result = export_incremental(&mut store, baseline, linked, &state, &package).unwrap();
     assert_eq!(result.bytes_written, 4);
     assert_eq!(
         fs::metadata(package.join("files/a")).unwrap().ino(),
@@ -216,16 +215,16 @@ fn incremental_packages_record_topology_only_changes_and_link_payloads() {
             .iter()
             .all(|c| c["old"] == c["new"] && c["hardlink"] == "a")
     );
-    export_incremental(&mut store, baseline, linked, &state, &package, &report).unwrap();
+    export_incremental(&mut store, baseline, linked, &state, &package).unwrap();
     fs::remove_file(package.join("files/b")).unwrap();
     fs::copy(package.join("files/a"), package.join("files/b")).unwrap();
-    assert!(export_incremental(&mut store, baseline, linked, &state, &package, &report).is_err());
+    assert!(export_incremental(&mut store, baseline, linked, &state, &package).is_err());
     // An added alias refers to an unchanged anchor without exporting that anchor.
     fs::hard_link(src.join("a"), src.join("d")).unwrap();
     let added = publish_root(&src, &store);
     let package = t.path().join("added-alias");
     let report = package.join("changes.json");
-    export_incremental(&mut store, linked, added, &state, &package, &report).unwrap();
+    export_incremental(&mut store, linked, added, &state, &package).unwrap();
     assert!(!package.join("files/a").exists());
     assert_eq!(fs::read(package.join("files/d")).unwrap(), b"same");
     let json: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
@@ -282,7 +281,7 @@ fn incremental_files_deletions_empty_dirs_and_kind_changes() {
     let delta = t.path().join("package");
     let report = delta.join("changes.json");
     let state = t.path().join("state");
-    let out = export_incremental(&mut s, a, b, &state, &delta, &report).unwrap();
+    let out = export_incremental(&mut s, a, b, &state, &delta).unwrap();
     assert!(out.changes > 5);
     assert_eq!(fs::read(delta.join("files/changed")).unwrap(), b"updated");
     assert_eq!(fs::read(delta.join("files/stable")).unwrap(), b"now-file");
@@ -303,13 +302,13 @@ fn incremental_files_deletions_empty_dirs_and_kind_changes() {
     assert!(deleted.contains("removed"));
     assert!(deleted.contains("stable/a"));
     assert_eq!(
-        export_incremental(&mut s, a, b, &state, &delta, &delta.join("changes.json"))
+        export_incremental(&mut s, a, b, &state, &delta)
             .unwrap()
             .bytes_written,
         0
     );
     fs::write(delta.join("files/changed"), b"corrupt").unwrap();
-    assert!(export_incremental(&mut s, a, b, &state, &delta, &delta.join("changes.json")).is_err());
+    assert!(export_incremental(&mut s, a, b, &state, &delta).is_err());
 }
 struct Counting {
     store: Store,
@@ -527,45 +526,25 @@ fn malformed_totals_symlinks_and_package_conflicts_are_rejected() {
     fs::write(src.join("changed"), b"new").unwrap();
     let next = publish_root(&src, &store);
     let delta = t.path().join("delta");
-    let report = delta.join("changes.json");
-    assert!(
-        export_incremental(
-            &mut store,
-            original,
-            next,
-            &state,
-            &delta,
-            &delta.join("files/report.json")
-        )
-        .is_err()
-    );
-    export_incremental(&mut store, original, next, &state, &delta, &report).unwrap();
-    assert!(export_incremental(&mut store, next, original, &state, &delta, &report).is_err());
+    export_incremental(&mut store, original, next, &state, &delta).unwrap();
+    assert!(export_incremental(&mut store, next, original, &state, &delta).is_err());
 }
 
 /// Run the crash-injection subprocess when its temporary root is supplied through the environment.
 #[test]
 #[ignore = "helper subprocess used by process_crash_recovery"]
 fn crash_worker() {
-    let Some(root) = std::env::var_os("MERSYNC_TEST_CRASH_ROOT") else {
+    let Some(root) = mersync_testkit::crash_worker_root("MERSYNC_TEST_CRASH_ROOT") else {
         return;
     };
-    let root = PathBuf::from(root);
     let store = Store::new(root.join("repo")).unwrap();
     let target = store.latest().unwrap();
     struct Crash(Store);
     impl Source for Crash {
-        /// Delegate metadata reads to the subprocess test store.
-        fn object(&mut self, id: Id) -> Result<Object> {
-            self.0.object(id)
-        }
+        mersync_transport::forward_source!(0: object, latest);
         /// Exit the subprocess on its first content request to simulate an interrupted sync.
         fn data(&mut self, _: Id, _: u64) -> Result<Vec<u8>> {
             std::process::exit(77)
-        }
-        /// Return the subprocess test store's latest snapshot ID.
-        fn latest(&mut self) -> Result<Id> {
-            self.0.latest()
         }
     }
     sync_snapshot(
@@ -587,12 +566,9 @@ fn process_crash_recovery() {
     sync_snapshot(&mut store, a, &state, &output).unwrap();
     fs::write(src.join("changed"), b"after crash").unwrap();
     let b = publish_root(&src, &store);
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "crash_worker", "--ignored"])
-        .env("MERSYNC_TEST_CRASH_ROOT", t.path())
-        .status()
-        .unwrap();
-    assert_eq!(status.code(), Some(77));
+    let status =
+        mersync_testkit::run_crash_worker("crash_worker", "MERSYNC_TEST_CRASH_ROOT", t.path());
+    assert_eq!(status, Some(77));
     assert_eq!(active_root(&output).unwrap(), Some(a));
     assert!(state.join("journal.json").exists());
     sync_snapshot(&mut store, b, &state, &output).unwrap();
@@ -713,7 +689,7 @@ fn damaged_or_interrupted_installs_heal_on_next_sync() {
 /// Check traversal and synchronization of snapshots with flattened depth-limited directory listings.
 #[test]
 fn depth_limited_snapshots_list_subtrees_and_sync_like_ordinary_ones() {
-    use mersync_publisher::{Options, publish_with};
+    use mersync_publisher::{Options, publish_named};
     let t = tempfile::tempdir().unwrap();
     let src = t.path().join("source");
     fs::create_dir_all(src.join("a/b/c")).unwrap();
@@ -729,7 +705,7 @@ fn depth_limited_snapshots_list_subtrees_and_sync_like_ordinary_ones() {
         ..Options::default()
     };
     let mut store = Store::new(t.path().join("repo")).unwrap();
-    let a = publish_with(&src, &store, opt).unwrap();
+    let a = publish_named(&src, &store, opt, None).unwrap();
     // Level 1 ("a") lists its whole subtree as relative paths.
     let dir_a = child(&mut store, a, "a");
     let mut names = vec![];
@@ -761,7 +737,7 @@ fn depth_limited_snapshots_list_subtrees_and_sync_like_ordinary_ones() {
     fs::create_dir_all(src.join("a/b/new/deeper")).unwrap();
     fs::write(src.join("a/b/new/deeper/file"), b"new").unwrap();
     fs::remove_file(src.join("a/b-sibling/x")).unwrap();
-    let b = publish_with(&src, &store, opt).unwrap();
+    let b = publish_named(&src, &store, opt, None).unwrap();
     let report: BTreeSet<_> = changes(&mut store, a, b)
         .into_iter()
         .map(|c| (format!("{:?}", c.operation), c.path))
@@ -793,28 +769,21 @@ fn depth_limited_snapshots_list_subtrees_and_sync_like_ordinary_ones() {
 
     // Packages carry deep payloads at their relative paths.
     let package = t.path().join("package");
-    export_incremental(
-        &mut store,
-        a,
-        b,
-        &t.path().join("export-state"),
-        &package,
-        &package.join("changes.json"),
-    )
-    .unwrap();
+    export_incremental(&mut store, a, b, &t.path().join("export-state"), &package).unwrap();
     assert_eq!(
         fs::read(package.join("files/a/b/new/deeper/file")).unwrap(),
         b"new"
     );
     // A depth of zero would make the root a single listing.
     assert!(
-        publish_with(
+        publish_named(
             &src,
             &store,
             Options {
                 max_depth: Some(0),
                 ..opt
-            }
+            },
+            None
         )
         .is_err()
     );

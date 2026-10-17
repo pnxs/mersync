@@ -1,6 +1,6 @@
 use mersync_core::{Entry, Id, Kind, MAX_DEPTH, Metadata, Object, Params, Result, invalid};
 use mersync_transport::Source;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Read a snapshot and return its root directory ID and chunking parameters.
 /// Fail if `id` names another object kind.
@@ -9,7 +9,7 @@ pub fn snapshot(source: &mut dyn Source, id: Id) -> Result<(Id, Params)> {
     Ok((root, params))
 }
 /// Read a snapshot's directory root, chunking parameters, and hardlink capability flag.
-fn snapshot_details(source: &mut dyn Source, id: Id) -> Result<(Id, Params, bool)> {
+pub fn snapshot_details(source: &mut dyn Source, id: Id) -> Result<(Id, Params, bool)> {
     match source.object(id)? {
         Object::Snapshot {
             root,
@@ -17,6 +17,70 @@ fn snapshot_details(source: &mut dyn Source, id: Id) -> Result<(Id, Params, bool
             hardlinks,
         } => Ok((root, params, hardlinks)),
         _ => Err(invalid("expected Snapshot")),
+    }
+}
+/// The fields of a File object.
+pub struct FileObject {
+    pub size: u64,
+    pub digest: Id,
+    pub tree: Option<Id>,
+    pub params: Params,
+    pub metadata: Metadata,
+}
+/// Read a File object, failing if `id` names another object kind.
+pub fn file(source: &mut dyn Source, id: Id) -> Result<FileObject> {
+    match source.object(id)? {
+        Object::File {
+            size,
+            digest,
+            tree,
+            params,
+            metadata,
+        } => Ok(FileObject {
+            size,
+            digest,
+            tree,
+            params,
+            metadata,
+        }),
+        _ => Err(invalid("expected File")),
+    }
+}
+/// Hardlink groups seen in a tree: each anchor's file ID, smallest member path and
+/// member count.
+#[derive(Default)]
+pub(crate) struct LinkGroups(BTreeMap<String, (Id, String, usize)>);
+impl LinkGroups {
+    /// Record `path` as a member of group `anchor` holding file `id`; returns whether
+    /// it is the first member seen.
+    pub(crate) fn add(&mut self, anchor: &str, id: Id, path: &str) -> Result<bool> {
+        let Some((expected, first, count)) = self.0.get_mut(anchor) else {
+            self.0.insert(anchor.to_owned(), (id, path.to_owned(), 1));
+            return Ok(true);
+        };
+        if *expected != id {
+            return Err(invalid("hardlink group has inconsistent file objects"));
+        }
+        if path < first.as_str() {
+            *first = path.to_owned();
+        }
+        *count += 1;
+        Ok(false)
+    }
+    /// Check the groups against the snapshot's hardlink flag. Each group needs at
+    /// least two members and its smallest path as the anchor.
+    pub(crate) fn finish(&self, advertised: bool) -> Result<()> {
+        if advertised == self.0.is_empty() {
+            return Err(invalid(
+                "snapshot hardlink capability does not match its tree",
+            ));
+        }
+        for (anchor, (_, first, count)) in &self.0 {
+            if anchor != first || *count < 2 {
+                return Err(invalid("invalid hardlink group anchor/membership"));
+            }
+        }
+        Ok(())
     }
 }
 /// Children of a directory page are usually needed together; let the source batch them.
@@ -47,27 +111,23 @@ impl Directory {
     /// Like `new`; `prefetch` lets the source fetch the children of each page together,
     /// which only helps callers that read most of them.
     pub fn open(source: &mut dyn Source, id: Id, prefetch: bool) -> Result<Self> {
-        let mut frames = vec![];
-        let metadata = match source.object(id)? {
-            Object::Directory {
-                metadata,
-                entries,
-                pages,
-            } => {
-                if prefetch {
-                    self::prefetch(source, &entries, &pages);
-                }
-                frames.push(Frame {
-                    id,
-                    entries: entries.into(),
-                    pages: pages.into(),
-                });
-                metadata
-            }
-            _ => return Err(invalid("expected Directory")),
+        let Object::Directory {
+            metadata,
+            entries,
+            pages,
+        } = source.object(id)?
+        else {
+            return Err(invalid("expected Directory"));
         };
+        if prefetch {
+            self::prefetch(source, &entries, &pages);
+        }
         Ok(Self {
-            frames: std::mem::take(&mut frames),
+            frames: vec![Frame {
+                id,
+                entries: entries.into(),
+                pages: pages.into(),
+            }],
             last: None,
             prefetch,
             metadata,
@@ -75,7 +135,7 @@ impl Directory {
     }
     /// The page that would be entered next, if the following entries come from a page
     /// not yet opened (a page boundary).
-    pub fn next_page(&self) -> Option<Id> {
+    fn next_page(&self) -> Option<Id> {
         for frame in self.frames.iter().rev() {
             if !frame.entries.is_empty() {
                 return None;
@@ -87,7 +147,7 @@ impl Directory {
         None
     }
     /// Skip the page returned by `next_page` without reading it.
-    pub fn skip_page(&mut self) {
+    fn skip_page(&mut self) {
         for frame in self.frames.iter_mut().rev() {
             if frame.pages.pop_front().is_some() {
                 return;
@@ -183,10 +243,8 @@ fn record(
 ) -> Result<()> {
     let (old, new) = ids;
     let (size, digest) = if let (Kind::File, Some(id)) = (kind, new) {
-        match source.object(id)? {
-            Object::File { size, digest, .. } => (Some(size), Some(digest)),
-            _ => return Err(invalid("expected File")),
-        }
+        let f = file(source, id)?;
+        (Some(f.size), Some(f.digest))
     } else {
         (None, None)
     };
@@ -383,6 +441,27 @@ pub struct ChunkDiff {
     pub reused_bytes: u64,
 }
 
+impl ChunkDiff {
+    /// Add `other` to these totals.
+    pub fn add(&mut self, other: &Self) -> Result<()> {
+        for (total, value) in [
+            (&mut self.old_total, other.old_total),
+            (&mut self.total, other.total),
+            (&mut self.different, other.different),
+            (&mut self.reused, other.reused),
+            (&mut self.old_bytes, other.old_bytes),
+            (&mut self.total_bytes, other.total_bytes),
+            (&mut self.different_bytes, other.different_bytes),
+            (&mut self.reused_bytes, other.reused_bytes),
+        ] {
+            *total = total
+                .checked_add(value)
+                .ok_or_else(|| invalid("chunk summary overflow"))?;
+        }
+        Ok(())
+    }
+}
+
 /// Compare file chunk references without reading payloads. `None` represents an
 /// added/deleted side. Validate chunk-tree totals against the file's size.
 pub fn chunk_diff(source: &mut dyn Source, old: Option<Id>, new: Option<Id>) -> Result<ChunkDiff> {
@@ -391,10 +470,8 @@ pub fn chunk_diff(source: &mut dyn Source, old: Option<Id>, new: Option<Id>) -> 
         file: Option<Id>,
         mut emit: impl FnMut(Id, u64) -> Result<()>,
     ) -> Result<(u64, u64)> {
-        let Some(file) = file else { return Ok((0, 0)) };
-        let Object::File { size, tree, .. } = source.object(file)? else {
-            return Err(invalid("expected File"));
-        };
+        let Some(id) = file else { return Ok((0, 0)) };
+        let FileObject { size, tree, .. } = self::file(source, id)?;
         let (bytes, count) = match tree {
             Some(tree) => chunks(source, tree, |_, id, length| emit(id, length))?,
             None => (0, 0),
@@ -436,25 +513,13 @@ pub fn chunk_diff(source: &mut dyn Source, old: Option<Id>, new: Option<Id>) -> 
 /// Require a shared file ID, at least two members, and the smallest path as each anchor.
 /// Return immediately when the snapshot does not advertise hardlinks.
 pub fn validate_hardlink_groups(source: &mut dyn Source, target: Id) -> Result<()> {
-    use std::collections::BTreeMap;
-    let Object::Snapshot {
-        root, hardlinks, ..
-    } = source.object(target)?
-    else {
-        return Err(invalid("expected Snapshot"));
-    };
-    if !hardlinks {
-        return Ok(());
-    }
-    type Groups = BTreeMap<String, (Id, String, usize)>;
-    /// Gather hardlink group IDs, smallest member paths, and counts while walking directories.
-    /// Reject inconsistent file IDs and excessive tree depth.
+    /// Gather hardlink groups while walking directories, rejecting excessive depth.
     fn walk(
         source: &mut dyn Source,
         id: Id,
         prefix: &str,
         depth: usize,
-        groups: &mut Groups,
+        groups: &mut LinkGroups,
     ) -> Result<()> {
         if depth > MAX_DEPTH {
             return Err(invalid("tree depth limit"));
@@ -464,30 +529,19 @@ pub fn validate_hardlink_groups(source: &mut dyn Source, target: Id) -> Result<(
             let path = join(prefix, &e.name);
             if e.kind == Kind::Directory {
                 walk(source, e.id, &path, depth + 1, groups)?;
-            } else if let Some(anchor) = e.hardlink {
-                let g = groups.entry(anchor).or_insert((e.id, path.clone(), 0));
-                if g.0 != e.id {
-                    return Err(invalid("hardlink group has inconsistent file objects"));
-                }
-                if path < g.1 {
-                    g.1 = path;
-                }
-                g.2 += 1;
+            } else if let Some(anchor) = &e.hardlink {
+                groups.add(anchor, e.id, &path)?;
             }
         }
         Ok(())
     }
-    let mut groups = Groups::new();
+    let (root, _, hardlinks) = snapshot_details(source, target)?;
+    if !hardlinks {
+        return Ok(());
+    }
+    let mut groups = LinkGroups::default();
     walk(source, root, "", 0, &mut groups)?;
-    if groups.is_empty() {
-        return Err(invalid("snapshot advertises hardlinks without any groups"));
-    }
-    for (anchor, (_, first, count)) in groups {
-        if anchor != first || count < 2 {
-            return Err(invalid("invalid hardlink group anchor/membership"));
-        }
-    }
-    Ok(())
+    groups.finish(true)
 }
 
 /// Visit chunk references in file order, returning total bytes and chunk count.

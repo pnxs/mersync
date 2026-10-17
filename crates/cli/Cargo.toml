@@ -13,7 +13,6 @@ mersync-publisher.workspace = true
 mersync-transport.workspace = true
 mersync-sync.workspace = true
 clap.workspace = true
-url = "2"
 tempfile.workspace = true
 bytesize.workspace = true
 humantime.workspace = true

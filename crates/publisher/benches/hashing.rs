@@ -3,7 +3,7 @@ use mersync_core::{Id, Params, Result, data_id, file_hasher, invalid};
 use mersync_publisher::publish;
 use mersync_store::{Store, Verify};
 use serde_json::json;
-use std::{env, fs, hint::black_box, io::Read, path::Path, time::Instant};
+use std::{env, fs, hint::black_box, path::Path, time::Instant};
 
 fn setting(name: &str, default: usize) -> Result<usize> {
     let value = env::var(name).map_or(Ok(default), |s| s.parse().map_err(|_| invalid(name)))?;
@@ -187,14 +187,7 @@ fn run() -> Result<()> {
     for iteration in 0..iterations {
         timed("io/read-only", iteration, len as u64, 1, || {
             let mut file = fs::File::open(large.join("payload"))?;
-            let mut buf = [0; 65536];
-            loop {
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                black_box(&buf[..n]);
-            }
+            std::io::copy(&mut file, &mut std::io::sink())?;
             Ok(())
         })?;
     }
