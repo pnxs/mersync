@@ -38,6 +38,16 @@ fn file_url(store: &Path) -> String {
 }
 
 #[test]
+fn read_only_commands_do_not_create_a_store() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    let id = "0".repeat(64);
+    fails(cwd, &["inspect", "typo", &id]);
+    fails(cwd, &["tree", "--store", "typo"]);
+    assert!(!cwd.join("typo").exists());
+}
+
+#[test]
 fn publish_diff_inspect_gc_and_help_print_text() {
     let t = tempfile::tempdir().unwrap();
     let cwd = t.path();

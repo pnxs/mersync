@@ -84,6 +84,11 @@ pub fn open_nofollow(path: impl AsRef<Path>) -> std::io::Result<File> {
         .open(path)
 }
 
+/// Whether a directory entry is an `atomic_write` temporary left behind by a crash.
+fn is_tmp(e: &fs::DirEntry) -> bool {
+    e.file_name().to_string_lossy().starts_with(".tmp-")
+}
+
 /// Remove a file; returns whether it existed.
 pub fn remove_if_present(path: &Path) -> Result<bool> {
     match fs::remove_file(path) {
@@ -453,9 +458,14 @@ impl Store {
         if !dir.exists() {
             return Ok(vec![]);
         }
-        fs::read_dir(dir)?
-            .map(|e| parse_ref(&bounded_read(&e?.path(), 65)?))
-            .collect()
+        let mut roots = vec![];
+        for e in fs::read_dir(dir)? {
+            let e = e?;
+            if !is_tmp(&e) {
+                roots.push(parse_ref(&bounded_read(&e.path(), 65)?)?);
+            }
+        }
+        Ok(roots)
     }
 
     /// Whether a download is in progress (see `pending`).
@@ -464,7 +474,15 @@ impl Store {
             return Ok(!self.metadata_refs("pending")?.is_empty());
         }
         let dir = self.root.join("private/pending");
-        Ok(dir.exists() && fs::read_dir(dir)?.next().is_some())
+        if !dir.exists() {
+            return Ok(false);
+        }
+        for e in fs::read_dir(dir)? {
+            if !is_tmp(&e?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A publication batch: objects are appended to one temporary pack that becomes
@@ -503,6 +521,21 @@ pub fn parse_ref(b: &[u8]) -> Result<Id> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crash_temporaries_are_not_pending_or_retained_roots() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path()).unwrap();
+        for dir in ["private/pending", "private/retained"] {
+            ensure_dir(&t.path().join(dir)).unwrap();
+            fs::write(t.path().join(dir).join(".tmp-1"), b"partial").unwrap();
+        }
+        assert!(!s.has_pending().unwrap());
+        assert!(s.retained().unwrap().is_empty());
+        let id = s.put_data(b"x").unwrap();
+        s.pending(id).unwrap();
+        assert!(s.has_pending().unwrap());
+    }
+
     #[test]
     fn private_access_file_is_installed_preserved_and_restored() {
         let t = tempfile::tempdir().unwrap();

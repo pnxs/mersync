@@ -1130,7 +1130,7 @@ fn run(cli: Cli) -> Result<()> {
             let path = path.unwrap_or_default();
             let root = match store {
                 Some(store) => {
-                    let mut store = Store::new(here(store))?;
+                    let mut store = Store::open(here(store))?;
                     let _guard = store.writer_lock()?;
                     let id = match snapshot {
                         Some(id) => id,
@@ -1157,7 +1157,7 @@ fn run(cli: Cli) -> Result<()> {
             })
         }
         Command::Inspect { store, hash } => {
-            let store = Store::new(here(store))?;
+            let store = Store::open(here(store))?;
             let _guard = store.writer_lock()?;
             let object = store.object(hash)?;
             out.emit(serde_json::to_value(&object).or_invalid()?, || {

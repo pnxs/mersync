@@ -246,8 +246,11 @@ const STASH_BYTES: usize = 64 * 1024 * 1024;
 /// verified like any download when they are used; the oldest are dropped first.
 #[derive(Default)]
 struct Stash {
-    objects: BTreeMap<Id, Vec<u8>>,
-    order: VecDeque<Id>,
+    /// Each object with the insertion sequence number of its `order` entry.
+    objects: BTreeMap<Id, (u64, Vec<u8>)>,
+    /// Insertion order; entries whose sequence no longer matches were taken.
+    order: VecDeque<(u64, Id)>,
+    next: u64,
     bytes: usize,
 }
 
@@ -257,20 +260,34 @@ impl Stash {
             return;
         }
         self.bytes += b.len();
-        self.objects.insert(id, b);
-        self.order.push_back(id);
+        self.objects.insert(id, (self.next, b));
+        self.order.push_back((self.next, id));
+        self.next += 1;
         while self.bytes > STASH_BYTES {
-            let old = self.order.pop_front().unwrap();
-            if let Some(b) = self.objects.remove(&old) {
-                self.bytes -= b.len();
+            let (seq, old) = self.order.pop_front().unwrap();
+            if self.objects.get(&old).is_some_and(|(s, _)| *s == seq) {
+                self.bytes -= self.objects.remove(&old).unwrap().1.len();
             }
+        }
+        if self.order.len() > 2 * self.objects.len() + 64 {
+            let objects = &self.objects;
+            self.order
+                .retain(|(seq, id)| objects.get(id).is_some_and(|(s, _)| s == seq));
         }
     }
 
     fn take(&mut self, id: Id) -> Option<Vec<u8>> {
-        let b = self.objects.remove(&id)?;
+        let (_, b) = self.objects.remove(&id)?;
         self.bytes -= b.len();
         Some(b)
+    }
+
+    fn contains(&self, id: &Id) -> bool {
+        self.objects.contains_key(id)
+    }
+
+    fn get(&self, id: &Id) -> Option<&[u8]> {
+        self.objects.get(id).map(|(_, b)| &b[..])
     }
 }
 
@@ -433,6 +450,9 @@ impl UrlSource {
         else {
             unreachable!()
         };
+        if range.is_some_and(|(_, n)| n == 0) {
+            return Ok(Some(vec![]));
+        }
         let url = base.join(path).or_invalid()?;
         let limit = range.map_or(limit as u64, |(_, n)| n);
         let description = if multi.is_empty() {
@@ -462,9 +482,6 @@ impl UrlSource {
                 request = credentials.apply(request);
             }
             if let Some((offset, length)) = range {
-                if length == 0 {
-                    return Ok(Some(vec![]));
-                }
                 request = request.header(
                     reqwest::header::RANGE,
                     format!("bytes={offset}-{}", offset + length - 1),
@@ -765,7 +782,7 @@ impl UrlSource {
                     let pages: BTreeSet<_> = pending.iter().map(|(_, page)| *page).collect();
                     let missing: Vec<_> = pages
                         .iter()
-                        .filter(|id| !self.lookup_pages.objects.contains_key(id))
+                        .filter(|id| !self.lookup_pages.contains(id))
                         .copied()
                         .collect();
                     let requests: Vec<_> = missing
@@ -781,7 +798,7 @@ impl UrlSource {
                     }
                     let mut nodes = BTreeMap::new();
                     for page in pages {
-                        if let Some(bytes) = self.lookup_pages.objects.get(&page) {
+                        if let Some(bytes) = self.lookup_pages.get(&page) {
                             let node = LookupNode::decode(bytes, page)?;
                             if let LookupNode::Leaf(entries) = &node {
                                 self.cache.add_index(
@@ -1118,7 +1135,7 @@ impl UrlSource {
         let candidates: Vec<_> = ids
             .iter()
             .copied()
-            .filter(|id| !self.stash.objects.contains_key(id))
+            .filter(|id| !self.stash.contains(id))
             .take(1024)
             .collect();
         let mut missing = vec![];
@@ -1279,6 +1296,27 @@ impl Source for UrlSource {
 mod tests {
     use super::*;
     use mersync_testkit::overwrite;
+
+    #[test]
+    fn stash_reinsert_after_take_keeps_the_new_copy() {
+        let mut stash = Stash::default();
+        let id = |n: u8| Id([n; 32]);
+        let half = vec![0; STASH_BYTES / 2];
+        stash.insert(id(1), half.clone());
+        assert!(stash.take(id(1)).is_some());
+        stash.insert(id(2), half.clone());
+        stash.insert(id(1), half.clone());
+        // The stale entry for the first copy of 1 must not evict the second copy.
+        stash.insert(id(3), vec![0; 1]);
+        assert!(stash.contains(&id(1)));
+        assert!(!stash.contains(&id(2)));
+        // Taken entries are compacted away instead of accumulating.
+        for _ in 0..1000 {
+            stash.insert(id(4), vec![0; 1]);
+            stash.take(id(4));
+        }
+        assert!(stash.order.len() < 100);
+    }
 
     #[test]
     fn file_source_caches_and_verifies_objects_without_modifying_source() {
