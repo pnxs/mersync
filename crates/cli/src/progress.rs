@@ -56,7 +56,7 @@ fn show(line: &str, finished: bool) {
         return;
     }
     let _ = display.clear(&mut out);
-    // Keep the complete statistics visible as a compact four-row display.
+    // Keep the complete statistics visible as a compact display.
     let fields: Vec<_> = line.split(" | ").collect();
     display.lines = fields.chunks(2).map(|parts| parts.join(" | ")).collect();
     let _ = display.draw(&mut out);
@@ -151,7 +151,7 @@ fn format_line(s: &ProgressSnapshot, elapsed: Duration, recent: f64, local: bool
     };
     let total = s.transferred_bytes();
     format!(
-        "sync [{:.0}s] {} | {} | {} {} ({} metadata) | {} recent, {} avg | {} written, {} reused | {} requests",
+        "sync [{:.0}s] {} | {} | {} {} ({} metadata) | {} recent, {} avg | {} written, {} reused | {} resumed | {} requests",
         elapsed.as_secs_f64(),
         s.phase,
         changes,
@@ -162,6 +162,7 @@ fn format_line(s: &ProgressSnapshot, elapsed: Duration, recent: f64, local: bool
         rate(total as f64 / elapsed.as_secs_f64().max(0.001)),
         super::bytes(s.written_bytes),
         super::bytes(s.reused_bytes),
+        super::bytes(s.resumed_bytes),
         s.requests,
     )
 }

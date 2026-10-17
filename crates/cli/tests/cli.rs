@@ -420,6 +420,7 @@ fn http_sync_discovers_the_directory_from_subdirectories() {
     let empty = json(&output, &["status"]);
     assert!(empty["active"].is_null());
     assert_eq!(empty["url"], url.as_str());
+    assert!(fails(&output, &["diff"]).contains("no snapshot installed yet"));
     let first = mersync(&output, &["sync", "--target", "release-1"]);
     let second = json(&output.join("sub"), &["sync"]);
     let versions = json(&output, &["store", "versions"]);
@@ -457,6 +458,48 @@ fn http_sync_discovers_the_directory_from_subdirectories() {
     assert_eq!(
         json(&output, &["store", "versions"])["versions"][0]["snapshot"],
         newer
+    );
+    // Preview discovers the configured HTTP source from a subdirectory, pins
+    // latest, and reports chunk details without changing the installed snapshot.
+    let preview = Command::new(env!("CARGO_BIN_EXE_mersync"))
+        .current_dir(output.join("sub"))
+        .args(["--debug=trace", "diff", "--verbose"])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let text = String::from_utf8(preview.stdout).unwrap();
+    assert!(text.contains("~ hello"), "{text}");
+    assert!(text.contains("1/1 different"), "{text}");
+    let trace = String::from_utf8(preview.stderr).unwrap();
+    assert!(!trace.contains("(chunks)"), "{trace}");
+    assert!(!trace.contains("(prefetch)"), "{trace}");
+    let preview = json(&output.join("sub"), &["diff", "--verbose"]);
+    assert_eq!(preview["from"], root);
+    assert_eq!(preview["to"], newer);
+    assert_eq!(preview["chunk_summary"]["different_bytes"], 7);
+    assert_eq!(preview["changes"][0]["path"], "hello");
+    assert_eq!(
+        json(
+            cwd,
+            &["-C", "installed/sub", "diff", "-v", "--target", &newer]
+        ),
+        preview
+    );
+    assert_eq!(
+        json(&output, &["diff", "--target", "release-1"])["changes"],
+        serde_json::json!([])
+    );
+    assert_eq!(json(&output, &["status"])["active"], root);
+    assert_eq!(fs::read(output.join("hello")).unwrap(), b"hello");
+    assert!(!output.join(".mersync/journal.json").exists());
+    assert!(fails(cwd, &["diff", "repo"]).contains("required"));
+    assert!(
+        fails(cwd, &["diff", "repo", &root, &newer, "--target", "latest"])
+            .contains("cannot be used")
     );
     mersync(cwd, &["store", "forget", "repo", &root, "--apply"]);
     mersync(cwd, &["store", "untag", "repo", "release-1", "--apply"]);
@@ -1160,4 +1203,62 @@ fn store_commands_discover_the_configured_local_store() {
     fs::write(work.join(".mersync/config.json"), b"invalid").unwrap();
     assert!(json(&work, &["store", "status", "../other"])["latest"].is_null());
     fails(&work, &["store", "status"]);
+}
+
+#[test]
+fn diff_during_interrupted_sync_uses_snapshot_baseline() {
+    let t = tempfile::tempdir().unwrap();
+    let cwd = t.path();
+    fs::create_dir(cwd.join("source")).unwrap();
+    fs::write(cwd.join("source/file"), b"old").unwrap();
+    let old = json(cwd, &["store", "publish", "source", "repo"])["root"].clone();
+    mersync(cwd, &["clone", &file_url(&cwd.join("repo")), "installed"]);
+    fs::write(cwd.join("source/file"), b"new").unwrap();
+    let target = json(cwd, &["store", "publish", "source", "repo"])["root"].clone();
+    let output = cwd.join("installed");
+    let state = output.join(STATE_DIR);
+    let root = fs::read(state.join("root")).unwrap();
+    let clean = json(&output, &["diff", "-v"]);
+    fs::create_dir(state.join(".staging-test")).unwrap();
+    fs::write(state.join(".staging-test/partial"), b"downloaded").unwrap();
+    for phase in ["Preparing", "Installing"] {
+        let journal = serde_json::to_vec(&serde_json::json!({
+            "target": target, "previous": old,
+            "phase": phase, "staging": ".staging-test"
+        }))
+        .unwrap();
+        fs::write(state.join("journal.json"), &journal).unwrap();
+        if phase == "Installing" {
+            // Recovery may temporarily remove the root marker; the journal
+            // still records the predecessor. Visible files are not the baseline.
+            fs::remove_file(state.join("root")).unwrap();
+            fs::write(output.join("file"), b"partially installed").unwrap();
+        }
+        let preview = json(&output, &["diff", "-v"]);
+        assert_eq!(preview["from"], old);
+        assert_eq!(preview["to"], target);
+        assert_eq!(preview["changes"], clean["changes"]);
+        assert_eq!(preview["chunk_summary"], clean["chunk_summary"]);
+        assert_eq!(preview["pending_sync"]["target"], target);
+        assert_eq!(preview["pending_sync"]["phase"], phase.to_lowercase());
+        let text = mersync(&output, &["diff"]);
+        assert!(text.contains(&format!("Snapshot baseline: {}", old.as_str().unwrap())));
+        assert!(text.contains("Comparing snapshots"));
+        assert_eq!(mersync(&output, &["--quiet", "diff"]), "");
+        assert_eq!(fs::read(state.join("journal.json")).unwrap(), journal);
+        assert_eq!(
+            fs::read(state.join(".staging-test/partial")).unwrap(),
+            b"downloaded"
+        );
+        if phase == "Preparing" {
+            assert_eq!(fs::read(state.join("root")).unwrap(), root);
+            assert_eq!(fs::read(output.join("file")).unwrap(), b"old");
+        } else {
+            assert!(!state.join("root").exists());
+            assert_eq!(
+                fs::read(output.join("file")).unwrap(),
+                b"partially installed"
+            );
+        }
+    }
 }

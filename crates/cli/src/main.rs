@@ -107,11 +107,18 @@ enum Command {
     Status,
     /// Check installed files and metadata against the installed snapshot.
     Verify,
-    /// List the changes between two snapshots of a store without reading content.
+    /// Preview changes from the configured server, or compare two local-store snapshots.
     Diff {
-        store: PathBuf,
-        from: Id,
-        to: Id,
+        /// Local store; omit all positional arguments to compare installed -> server.
+        #[arg(requires_all = ["from", "to"], conflicts_with = "target")]
+        store: Option<PathBuf>,
+        #[arg(requires_all = ["store", "to"])]
+        from: Option<Id>,
+        #[arg(requires_all = ["store", "from"])]
+        to: Option<Id>,
+        /// Server snapshot hash or named ref to compare against [default: latest].
+        #[arg(long, conflicts_with_all = ["store", "from", "to"])]
+        target: Option<String>,
         /// Show different/total chunks and reuse for each changed file.
         #[arg(short, long)]
         verbose: bool,
@@ -352,7 +359,7 @@ fn sync(out: &Output, dir: &Workdir, target: &str, started: Instant) -> Result<(
                 "  changes   {}, {} written\n  transfer  {}\n  time      {}\n",
                 plural(result.changed_files, "file"),
                 bytes(result.bytes_written),
-                format_args!("{} ({}/s average), {} reused locally", transfer(m), bytes((stats.snapshot().transferred_bytes() as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64), bytes(stats.snapshot().reused_bytes)),
+                format_args!("{} ({}/s average), {} reused locally, {} resumed", transfer(m), bytes((stats.snapshot().transferred_bytes() as f64 / started.elapsed().as_secs_f64().max(0.001)) as u64), bytes(stats.snapshot().reused_bytes), bytes(stats.snapshot().resumed_bytes)),
                 elapsed(started),
             );
             s
@@ -360,27 +367,56 @@ fn sync(out: &Output, dir: &Workdir, target: &str, started: Instant) -> Result<(
     )
 }
 
-fn print_diff(out: &Output, store: &mut Store, from: Id, to: Id, verbose: bool) -> Result<()> {
+/// Preview reads exact metadata ranges, without speculative reads of nearby
+/// payload or changes to installed/pending roots.
+struct MetadataOnly<'a>(&'a mut dyn Source);
+impl Source for MetadataOnly<'_> {
+    fn object(&mut self, id: Id) -> Result<Object> {
+        self.0.object(id)
+    }
+    fn latest(&mut self) -> Result<Id> {
+        self.0.latest()
+    }
+    fn data(&mut self, _id: Id, _length: u64) -> Result<Vec<u8>> {
+        Err(invalid("diff must not read file contents"))
+    }
+}
+
+fn print_diff(
+    out: &Output,
+    store: &mut dyn Source,
+    from: Id,
+    to: Id,
+    verbose: bool,
+    pending: Option<&mersync_sync::PendingSync>,
+) -> Result<()> {
     mersync_sync::tree::validate_hardlink_groups(store, to)?;
     let mut w = io::stdout().lock();
     if out.json {
         let version = mersync_sync::tree::REPORT_VERSION;
         write!(
             w,
-            "{{\"version\":{version},\"from\":\"{from}\",\"to\":\"{to}\",\"changes\":["
+            "{{\"version\":{version},\"from\":\"{from}\",\"to\":\"{to}\","
+        )?;
+        if let Some(pending) = pending {
+            write!(w, "\"pending_sync\":")?;
+            serde_json::to_writer(&mut w, pending).or_invalid()?;
+            write!(w, ",")?;
+        }
+        write!(w, "\"changes\":[")?;
+    } else if let Some(pending) = pending.filter(|_| !out.quiet) {
+        writeln!(w, "Snapshot baseline: {from}\nComparison target: {to}")?;
+        writeln!(w, "Pending sync: {} ({})", pending.target, pending.phase)?;
+        writeln!(
+            w,
+            "Comparing snapshots; current files may reflect an incomplete sync."
         )?;
     }
     let mut count = 0u64;
     let mut summary = mersync_sync::tree::ChunkDiff::default();
-    // Share the store's index and writer lock while the diff walker borrows `store`.
-    let mut chunk_source = store.clone();
-    mersync_sync::tree::diff(store, from, to, |c| {
+    mersync_sync::tree::diff_with_source(store, from, to, |source, c| {
         let chunks = if verbose && c.kind == Kind::File {
-            Some(mersync_sync::tree::chunk_diff(
-                &mut chunk_source,
-                c.old,
-                c.new,
-            )?)
+            Some(mersync_sync::tree::chunk_diff(source, c.old, c.new)?)
         } else {
             None
         };
@@ -1044,11 +1080,34 @@ fn run(cli: Cli) -> Result<()> {
             store,
             from,
             to,
+            target,
             verbose,
         } => {
-            let mut store = Store::new(here(store))?;
-            let _guard = store.writer_lock()?;
-            print_diff(&out, &mut store, from, to, verbose)
+            if let (Some(store), Some(from), Some(to)) = (store, from, to) {
+                let mut store = Store::open(here(store))?;
+                let _guard = store.writer_lock()?;
+                print_diff(&out, &mut store, from, to, verbose, None)
+            } else {
+                let dir = Workdir::find(&cwd)?;
+                let _guard = lock(&dir.state)?;
+                let pending = mersync_sync::pending_sync(&dir.state)?;
+                let from = mersync_sync::active_root(&dir.output)?
+                    .or_else(|| pending.as_ref().and_then(|p| p.previous))
+                    .ok_or_else(|| {
+                        invalid("no snapshot installed yet; run `mersync sync` first")
+                    })?;
+                let mut source = dir.source()?;
+                let _cache_guard = source.cache.writer_lock()?;
+                let to = resolve_target(&mut source, target.as_deref().unwrap_or("latest"))?;
+                print_diff(
+                    &out,
+                    &mut MetadataOnly(&mut source),
+                    from,
+                    to,
+                    verbose,
+                    pending.as_ref(),
+                )
+            }
         }
         Command::Gc { store, apply } => store::gc(&Store::open(here(store))?, apply, &out),
         Command::Tree {

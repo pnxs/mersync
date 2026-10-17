@@ -9,7 +9,7 @@ use mersync_store::{
     sync_filesystem, unique, write_ref,
 };
 use mersync_transport::{ProgressEvent, Source, TransferMode};
-pub use snapshot::{SyncResult, active_root, sync_snapshot};
+pub use snapshot::{PendingSync, SyncResult, active_root, pending_sync, sync_snapshot};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},

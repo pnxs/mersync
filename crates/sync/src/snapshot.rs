@@ -72,6 +72,35 @@ struct Journal {
     phase: Phase,
 }
 
+/// Read-only description of an interrupted sync.
+#[derive(Debug, serde::Serialize)]
+pub struct PendingSync {
+    pub target: Id,
+    pub previous: Option<Id>,
+    pub phase: &'static str,
+}
+
+/// Inspect the journal without recovering or changing the transaction.
+pub fn pending_sync(state: &Path) -> Result<Option<PendingSync>> {
+    let path = state.join("journal.json");
+    let bytes = match bounded_read(&path, 65536) {
+        Ok(bytes) => bytes,
+        Err(mersync_core::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let journal: Journal = serde_json::from_slice(&bytes).or_invalid()?;
+    Ok(Some(PendingSync {
+        target: journal.target,
+        previous: journal.previous,
+        phase: match journal.phase {
+            Phase::Preparing => "preparing",
+            Phase::Installing => "installing",
+        },
+    }))
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct SyncResult {
     pub target: Id,
@@ -472,6 +501,80 @@ fn finish_install(
     Ok(())
 }
 
+/// Verified payload retained independently of staging and target snapshot. Hashes
+/// permit reuse after restart, repacking, or a change to the requested target.
+struct DownloadSource<'a> {
+    source: &'a mut dyn Source,
+    downloads: mersync_store::Downloads,
+    resuming: bool,
+}
+impl Source for DownloadSource<'_> {
+    fn object(&mut self, id: Id) -> Result<Object> {
+        self.source.object(id)
+    }
+    fn cached_object(&mut self, id: Id) -> Result<Option<Object>> {
+        self.source.cached_object(id)
+    }
+    fn latest(&mut self) -> Result<Id> {
+        self.source.latest()
+    }
+    fn pending(&mut self, id: Id) -> Result<()> {
+        self.source.pending(id)
+    }
+    fn clear_pending(&mut self, id: Id) -> Result<()> {
+        self.source.clear_pending(id)
+    }
+    fn keep_root(&mut self, root: Root, id: Id) -> Result<()> {
+        self.source.keep_root(root, id)
+    }
+    fn progress(&mut self, event: ProgressEvent) {
+        self.source.progress(event);
+    }
+    fn reused_data(&mut self) {
+        self.source.reused_data();
+    }
+    fn prefetch(&mut self, ids: &[Id]) {
+        self.source.prefetch(ids);
+    }
+    fn transfer_mode(&mut self, mode: TransferMode) -> Result<()> {
+        // Restarted cold installs must not re-download large speculative blocks
+        // containing already cached chunks merely to retrieve a missing chunk.
+        let mode = if self.resuming && mode == TransferMode::FullContent {
+            TransferMode::FullMetadata
+        } else {
+            mode
+        };
+        self.source.transfer_mode(mode)
+    }
+    fn data(&mut self, id: Id, length: u64) -> Result<Vec<u8>> {
+        Ok(self.data_many(&[(id, length)])?.remove(0))
+    }
+    fn data_many(&mut self, wanted: &[(Id, u64)]) -> Result<Vec<Vec<u8>>> {
+        let mut out = vec![Vec::new(); wanted.len()];
+        let mut missing = vec![];
+        let mut indices = vec![];
+        for (i, &(id, length)) in wanted.iter().enumerate() {
+            if let Some(bytes) = self.downloads.get(id, length)? {
+                out[i] = bytes;
+                self.source.reused_data();
+                self.source.progress(ProgressEvent::Resumed(length));
+                tracing::trace!(%id, "reused downloaded chunk");
+            } else {
+                missing.push((id, length));
+                indices.push(i);
+            }
+        }
+        if !missing.is_empty() {
+            let bytes = self.source.data_many(&missing)?;
+            self.downloads.put_many(&missing, &bytes)?;
+            for (i, bytes) in indices.into_iter().zip(bytes) {
+                out[i] = bytes;
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Install a snapshot through staged files and a recoverable activation journal.
 /// Lock and bind the state and output, resume interrupted work, and reuse installed data.
 /// Reject unmanaged output entries on first installation and overlapping state/output paths
@@ -515,12 +618,37 @@ fn sync_snapshot_inner(
         None
     };
 
-    if active_root(&output)?.is_none() {
+    let downloads = mersync_store::Downloads::open(&state)?;
+    let resuming = !downloads.is_empty()?;
+    if resuming {
+        tracing::info!("resuming sync with verified downloaded chunks");
+    }
+    let mut resumable = DownloadSource {
+        source,
+        downloads,
+        resuming,
+    };
+    let result = sync_snapshot_locked(&mut resumable, target, &state, &output, &meta);
+    if result.is_ok() {
+        resumable.downloads.remove()?;
+    }
+    result
+}
+
+/// Caller holds state and output locks throughout reconstruction and cleanup.
+fn sync_snapshot_locked(
+    source: &mut dyn Source,
+    target: Id,
+    state: &Path,
+    output: &Path,
+    meta: &Path,
+) -> Result<SyncResult> {
+    if active_root(output)?.is_none() {
         source.transfer_mode(TransferMode::FullMetadata)?;
     }
     let (root, _) = tree::snapshot(source, target)?;
     validate_root(source, root)?;
-    Config::bind(&state, &output)?;
+    Config::bind(state, output)?;
     let journal_path = state.join("journal.json");
 
     // After an interrupted sync the installed files are checked by content.
@@ -528,35 +656,35 @@ fn sync_snapshot_inner(
     if recovered {
         let journal: Journal =
             serde_json::from_slice(&bounded_read(&journal_path, 65536)?).or_invalid()?;
-        let (stage, _) = transaction_paths(&meta, &journal)?;
+        let (stage, _) = transaction_paths(meta, &journal)?;
         if journal.phase == Phase::Installing {
-            finish_install(source, &journal, &output, &meta)?;
+            finish_install(source, &journal, output, meta)?;
         } else {
             if stage.exists() {
                 if !fs::symlink_metadata(&stage)?.is_dir() {
                     return Err(invalid("unsafe stale staging"));
                 }
                 fs::remove_dir_all(stage)?;
-                sync_dir(&meta)?;
+                sync_dir(meta)?;
             }
             source.clear_pending(journal.target)?;
         }
         fs::remove_file(&journal_path)?;
-        sync_dir(&state)?;
+        sync_dir(state)?;
     }
 
-    let previous = active_root(&output)?;
+    let previous = active_root(output)?;
     // A completed previous sync is trusted without walking the tree; kept files in
     // changed directories are checked while staging. After an interrupted sync the
     // installed content is verified, and a mismatch heals the tree: every file is
     // rebuilt from verified local chunks plus downloads.
     let trusted = match previous {
-        Some(previous) if recovered => verify_tree(source, previous, &output)
+        Some(previous) if recovered => verify_tree(source, previous, output)
             .inspect_err(|e| tracing::warn!(%e, "installed tree does not verify; healing"))
             .is_ok(),
         Some(_) => true,
         None => {
-            for e in fs::read_dir(&output)? {
+            for e in fs::read_dir(output)? {
                 if e?.file_name() != STATE_DIR {
                     return Err(invalid("output contains unmanaged files"));
                 }
@@ -615,7 +743,7 @@ fn sync_snapshot_inner(
         phase: Phase::Preparing,
         staging: format!(".staging-{}", unique()),
     };
-    let (stage, _) = transaction_paths(&meta, &journal)?;
+    let (stage, _) = transaction_paths(meta, &journal)?;
     atomic_write(&journal_path, &serde_json::to_vec(&journal).or_invalid()?)?;
     source.pending(target)?;
     if previous.is_none() {
@@ -626,7 +754,7 @@ fn sync_snapshot_inner(
         root: stage.clone(),
         ..Default::default()
     };
-    let bytes_written = stage_dir(source, root, old_root, &output, &stage, 0, &mut links)?;
+    let bytes_written = stage_dir(source, root, old_root, output, &stage, 0, &mut links)?;
     if previous.is_none() {
         changed_files = links.files;
         source.progress(ProgressEvent::Changes {
@@ -646,9 +774,9 @@ fn sync_snapshot_inner(
         // (and is replayed from the journal if interrupted).
         remove_if_present(&meta.join("root"))?;
     }
-    finish_install(source, &journal, &output, &meta)?;
+    finish_install(source, &journal, output, meta)?;
     fs::remove_file(journal_path)?;
-    sync_dir(&state)?;
+    sync_dir(state)?;
     Ok(SyncResult {
         target,
         previous,

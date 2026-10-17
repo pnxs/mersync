@@ -573,3 +573,77 @@ fn cold_sync_batches_across_files_and_incremental_sync_stays_small() {
         http.metrics.requests
     );
 }
+
+/// An interrupted cold HTTP install resumes cached payload without fetching it
+/// again through speculative pack blocks, and removes the cache after activation.
+#[test]
+fn interrupted_http_sync_resumes_completed_download_batches() {
+    use mersync_transport::{Progress, TransferMode};
+    struct Interrupt {
+        inner: UrlSource,
+        batches: usize,
+    }
+    impl Source for Interrupt {
+        fn object(&mut self, id: Id) -> mersync_core::Result<Object> {
+            self.inner.object(id)
+        }
+        fn latest(&mut self) -> mersync_core::Result<Id> {
+            self.inner.latest()
+        }
+        fn data(&mut self, id: Id, n: u64) -> mersync_core::Result<Vec<u8>> {
+            self.inner.data(id, n)
+        }
+        fn data_many(&mut self, ids: &[(Id, u64)]) -> mersync_core::Result<Vec<Vec<u8>>> {
+            self.batches += 1;
+            if self.batches == 2 {
+                return Err(mersync_core::invalid("test interruption"));
+            }
+            self.inner.data_many(ids)
+        }
+        fn transfer_mode(&mut self, mode: TransferMode) -> mersync_core::Result<()> {
+            self.inner.transfer_mode(mode)
+        }
+        fn pending(&mut self, id: Id) -> mersync_core::Result<()> {
+            self.inner.pending(id)
+        }
+        fn clear_pending(&mut self, id: Id) -> mersync_core::Result<()> {
+            self.inner.clear_pending(id)
+        }
+        fn keep_root(&mut self, root: mersync_store::Root, id: Id) -> mersync_core::Result<()> {
+            self.inner.keep_root(root, id)
+        }
+    }
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let bytes = data(20 * 1024 * 1024);
+    fs::write(src.join("large"), &bytes).unwrap();
+    let repo = Store::new(t.path().join("repo")).unwrap();
+    let target = publish(&src, &repo, Params::default(), false).unwrap();
+    let server = Server::new(repo.root.clone(), None, None);
+    let state = t.path().join("state");
+    let out = t.path().join("out");
+    let mut first = Interrupt {
+        inner: UrlSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap(),
+        batches: 0,
+    };
+    assert!(
+        sync_snapshot(&mut first, target, &state, &out)
+            .unwrap_err()
+            .to_string()
+            .contains("test interruption")
+    );
+    assert_eq!(active_root(&out).unwrap(), None);
+    drop(first);
+    let progress = Progress::default();
+    let mut resumed = UrlSource::new(&server.url, Store::metadata(&state).unwrap(), true).unwrap();
+    resumed.observe_progress(progress.clone());
+    sync_snapshot(&mut resumed, target, &state, &out).unwrap();
+    assert!(progress.snapshot().resumed_bytes >= 8 * 1024 * 1024);
+    assert!(resumed.metrics.chunk_bytes < 13 * 1024 * 1024);
+    assert_eq!(resumed.metrics.prefetch_bytes, 0);
+    assert_eq!(fs::read(out.join("large")).unwrap(), bytes);
+    assert_eq!(active_root(&out).unwrap(), Some(target));
+    assert!(!state.join("downloads.db").exists());
+    assert!(resumed.cache.metadata_refs("pending").unwrap().is_empty());
+}

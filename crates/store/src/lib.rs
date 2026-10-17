@@ -7,6 +7,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 mod config;
+mod downloads;
+pub use downloads::Downloads;
 mod lookup;
 pub use config::{STORE_CONFIG, StoreConfig};
 mod metadata;

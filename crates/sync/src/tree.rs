@@ -179,7 +179,7 @@ fn record(
     kind: Kind,
     ids: (Option<Id>, Option<Id>),
     hardlink: Option<String>,
-    emit: &mut dyn FnMut(Change) -> Result<()>,
+    emit: &mut dyn FnMut(&mut dyn Source, Change) -> Result<()>,
 ) -> Result<()> {
     let (old, new) = ids;
     let (size, digest) = if let (Kind::File, Some(id)) = (kind, new) {
@@ -190,16 +190,19 @@ fn record(
     } else {
         (None, None)
     };
-    emit(Change {
-        operation,
-        path: path.into(),
-        kind,
-        old,
-        new,
-        size,
-        digest,
-        hardlink,
-    })
+    emit(
+        source,
+        Change {
+            operation,
+            path: path.into(),
+            kind,
+            old,
+            new,
+            size,
+            digest,
+            hardlink,
+        },
+    )
 }
 /// Emit additions or deletions for an entire subtree, visiting each parent before its children.
 /// Reject traversal beyond the tree depth limit.
@@ -209,7 +212,7 @@ fn subtree(
     path: &str,
     add: bool,
     depth: usize,
-    emit: &mut dyn FnMut(Change) -> Result<()>,
+    emit: &mut dyn FnMut(&mut dyn Source, Change) -> Result<()>,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err(invalid("tree depth limit"));
@@ -251,7 +254,7 @@ fn compare(
     new: Id,
     prefix: &str,
     depth: usize,
-    emit: &mut dyn FnMut(Change) -> Result<()>,
+    emit: &mut dyn FnMut(&mut dyn Source, Change) -> Result<()>,
 ) -> Result<()> {
     if old == new {
         return Ok(());
@@ -341,13 +344,24 @@ pub fn diff(
     new: Id,
     mut emit: impl FnMut(Change) -> Result<()>,
 ) -> Result<()> {
+    diff_with_source(source, old, new, |_, change| emit(change))
+}
+
+/// Like `diff`, but lend the source to each callback for streaming chunk details.
+/// This avoids buffering all changes or opening a second remote connection pool.
+pub fn diff_with_source(
+    source: &mut dyn Source,
+    old: Id,
+    new: Id,
+    mut emit: impl FnMut(&mut dyn Source, Change) -> Result<()>,
+) -> Result<()> {
     let (a, _) = snapshot(source, old)?;
     let (b, _, hardlinks) = snapshot_details(source, new)?;
-    compare(source, a, b, "", 0, &mut |c| {
+    compare(source, a, b, "", 0, &mut |source, c| {
         if c.hardlink.is_some() && !hardlinks {
             return Err(invalid("snapshot does not advertise its hardlink entries"));
         }
-        emit(c)
+        emit(source, c)
     })
 }
 

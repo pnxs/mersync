@@ -10,6 +10,7 @@ pub struct ProgressSnapshot {
     pub changed_file_bytes: Option<u64>,
     pub written_bytes: u64,
     pub reused_bytes: u64,
+    pub resumed_bytes: u64,
     pub metadata_bytes: u64,
     pub chunk_bytes: u64,
     pub prefetch_bytes: u64,
@@ -27,6 +28,7 @@ pub enum ProgressEvent {
     Changes { files: u64, bytes: u64 },
     Written(u64),
     Reused(u64),
+    Resumed(u64),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,6 +47,7 @@ impl Progress {
             }
             ProgressEvent::Written(n) => s.written_bytes += n,
             ProgressEvent::Reused(n) => s.reused_bytes += n,
+            ProgressEvent::Resumed(n) => s.resumed_bytes += n,
         }
     }
     pub(super) fn request(&self) {
