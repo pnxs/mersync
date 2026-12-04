@@ -87,7 +87,16 @@ $ mersync -C ./copy sync
 
 For Basic authentication, use `--http-user` with either `--http-password-file` or `--http-password-env`. For bearer authentication, use either `--http-bearer-token-file` or `--http-bearer-token-env`. Environment options take a variable name; that variable must be set when the client runs. Secret files contain UTF-8 text; a terminal LF or CRLF is ignored. Basic and bearer authentication are mutually exclusive, and either can be combined with mTLS.
 
-mTLS uses a PEM client certificate chain and an unencrypted PEM private key. `--tls-ca-cert` adds a PEM CA bundle to the standard server trust roots; hostname and certificate verification remain enabled. TLS options require HTTPS, and the server must be configured to accept the client's certificate.
+For mutual TLS (mTLS), supply both `--tls-client-cert` and `--tls-client-key`: the first points to a PEM client certificate chain, and the second to its matching, unencrypted PEM private key. Supplying only one is rejected. These files identify the client; configure the static HTTPS server separately with its own server certificate/key and trust for the client's certificate.
+
+`--tls-ca-cert` optionally adds a PEM CA bundle to the standard server trust roots; hostname and certificate verification remain enabled. Use it when the server's certificate is signed by a private CA. It can be used alone without a client certificate/key, and is not required for mTLS when the server's certificate is already trusted. All three TLS options require an `https://` URL.
+
+Set these options on `clone` or `init`; subsequent `sync` commands use the saved settings. For example, to configure mTLS on an existing client directory:
+
+```console
+$ mersync -C ./copy init --tls-client-cert /secure/client.pem --tls-client-key /secure/client-key.pem --tls-ca-cert /secure/ca.pem
+$ mersync -C ./copy sync
+```
 
 Configuration saves only the username, environment variable names, and absolute file paths in `.mersync/config.json`. Secret values and private keys are not copied there. Credentials are loaded when the client opens a connection source, so subsequent commands pick up rotated files or environment values. All remote operations, including sync, export, verify, and tree inspection, use these settings. Authenticated redirects must remain on the same origin.
 

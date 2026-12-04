@@ -30,13 +30,13 @@ pub struct AuthOptions {
     /// Name of an environment variable containing the HTTP bearer token.
     #[arg(long)]
     http_bearer_token_env: Option<String>,
-    /// PEM client certificate chain for mutual TLS.
+    /// PEM client certificate chain for mutual TLS (HTTPS; requires --tls-client-key).
     #[arg(long, requires = "tls_client_key")]
     tls_client_cert: Option<PathBuf>,
-    /// Unencrypted PEM private key for mutual TLS.
+    /// Unencrypted PEM client private key (HTTPS; requires --tls-client-cert).
     #[arg(long, requires = "tls_client_cert")]
     tls_client_key: Option<PathBuf>,
-    /// PEM CA bundle to trust in addition to the standard server trust roots.
+    /// PEM CA bundle added to standard server trust roots (HTTPS; client cert/key optional).
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
     /// Remove saved HTTP credentials and custom TLS settings.
